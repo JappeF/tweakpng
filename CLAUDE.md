@@ -29,8 +29,9 @@ $msbuild = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBui
 & $msbuild "proj\vs2022\tweakpng.sln" /p:Configuration=Release /p:Platform=x64 /v:minimal
 ```
 
-Output: `Release64\tweakpng.exe` (x64 Release). There is no test suite; verify changes by
-running the app and inspecting the UI.
+Output: `Release64\tweakpng.exe` (x64 Release). There are UI tests in
+`tests/ui` that click through the real app in a Windows VM (`pwsh tests/ui/run.ps1`, see
+`tests/README.md`); add checks there when you change the Folder Overview or the viewer.
 
 ### Dependencies
 
@@ -58,6 +59,7 @@ Feature flags live in `twpng-config.h`:
 - `tweakpng.h` — shared structs (notably `globals_struct`), prototypes.
 - `tweakpng.rc` / `resource.h` — menus (`MENUMAIN`), dialogs, icons, accelerators.
 - `twpng-config.h` — build-time feature flags.
+- `tests/ui` — UI tests for the Folder Overview, the viewer and video playback.
 
 ## Dark mode notes (where the fragile bits are)
 
@@ -389,10 +391,16 @@ viewer (`twpng_OpenInViewer`), and Export CSV writes the shown rows (UTF-8 with 
 fixed columns for the common settings plus "Other settings").
 
 - **Scan** (`twpng_ScanThread`, one `struct twpng_scan` per run, ref-counted between the
-  dialog and the worker): lists the folder with sizes and times, allocates all records
-  up front (so the UI can read `recs[0..done)` without locks while the worker fills the
-  rest), and posts `WM_APP_SCAN` progress about every 100 ms. Stop / closing the dialog
-  only sets `cancel`; the worker frees the scan when it ends.
+  dialog and the worker): lists the folder with sizes and times and fills all records with
+  what the index knows before it sets `total`, so the UI has every name at once. The rest
+  (`todo[]`) is read one by one; a record's prompt and settings may only be used when its
+  `ready` flag is set (check it wherever `pos`/`neg`/`set`/`hasAI` are read). `WM_APP_SCAN`
+  is posted about every 100 ms. Stop / closing the dialog only sets `cancel`; the worker
+  frees the scan when it ends.
+- **Rows** (`twpng_FolderFilterMore`): built once for all records (`f->listed`), then the
+  records read since (`todo[f->seen..read)`) are matched again, at most once a second, as
+  they can start to match the search or move in the sort order. Records not read yet sort
+  last on metadata columns and match only on their name.
 - **Metadata-only reads** (`twpng_ScanFileAI`, no UI, worker-safe): PNG text chunks with
   IDAT skipped by seeking (`twpng_ScanPngAIText`, iTXt/zTXt via `twpng_Inflate`), the
   first 2 MB of a JPEG, WebP chunk headers up to `EXIF`, and the MP4 `moov` readers.
@@ -433,10 +441,18 @@ fixed columns for the common settings plus "Other settings").
   flags), so counting, filtering and drawing need no lookups. Changes are written by
   `twpng_FlushMarks` 500 ms after the last one (`TWPNG_MARKSTIMER` on the main window, also
   at exit), not on every click. Unmarking many names is one sorted merge.
-- **Search speed**: `twpng_SplitWords` folds the search words once; `twpng_HasWord` matches
-  through `g_fold` (lower case of every character, one lookup each), and
-  `twpng_MatchRange` splits a big folder over the processors. It runs on the UI thread,
-  which is fine at these times.
+- **Search**: `twpng_SplitWords` parses the box once into `struct twpng_words` (folded
+  words, `"phrase"`, `-not`, `file:`/`prompt:`/`neg:` and `key:value`), `twpng_RecMatches`
+  tests a record. `twpng_HasSetting` matches a key on whole words of a setting's name;
+  numbers compare as numbers, a seed on its first digits. A `key:value` is also looked for
+  literally (`<lora:name`). `twpng_HasWord` matches through `g_fold` (lower case of every
+  character, one lookup each), and `twpng_MatchRange` splits a big folder over the
+  processors. It runs on the UI thread, which is fine at these times.
+- **Thumbnails** (`twpng_FolderSetThumbs`, registry `aif_thumbs`): a small image list with one
+  transparent picture sets the row height; `twpng_FolderDrawThumb` paints in
+  `CDDS_ITEMPOSTPAINT` from a cache of 300 (`g_ft`, guarded by its critical section). Three
+  worker threads ask the shell, newest request first; scrolling drops requests for rows that
+  are gone (`twpng_FolderWantThumbs`). `WM_APP_FTHUMB` redraws the row.
 - **File actions** (`twpng_FolderTargets`: the marked shown rows, else the selection):
   Delete (Recycle Bin after a confirm, also the Delete key), Copy to / Move to (folder
   picker), all through `twpng_FileOp` (`IFileOperation` with `FOF_ALLOWUNDO`, so the shell

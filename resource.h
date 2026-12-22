@@ -129,6 +129,7 @@
 #define IDC_AF_COPYTO                   1144
 #define IDC_AF_MOVETO                   1145
 #define IDC_SPEEDSTEPS                  1146
+#define IDC_AF_THUMBS                   1147
 #define ID_EXIT                         40001
 #define ID_OPEN                         40002
 #define ID_SAVEAS                       40003

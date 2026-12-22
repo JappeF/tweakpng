@@ -1432,6 +1432,7 @@ static int SaveSettings()
 	r=RegSetValueEx(key,_T("aip_split_neg"),0,REG_DWORD,(LPBYTE)&globals.aip_split_neg,sizeof(DWORD));
 	r=RegSetValueEx(key,_T("aip_split_thumb"),0,REG_DWORD,(LPBYTE)&globals.aip_split_thumb,sizeof(DWORD));
 	r=RegSetValueEx(key,_T("aif_sort"),0,REG_DWORD,(LPBYTE)&globals.aif_sort,sizeof(DWORD));
+	r=RegSetValueEx(key,_T("aif_thumbs"),0,REG_DWORD,(LPBYTE)&globals.aif_thumbs,sizeof(DWORD));
 	r=RegSetValueEx(key,_T("vid_rate"),0,REG_DWORD,(LPBYTE)&globals.vid_rate,sizeof(DWORD));
 	r=RegSetValueEx(key,_T("vid_muted"),0,REG_DWORD,(LPBYTE)&globals.vid_muted,sizeof(DWORD));
 	r=RegSetValueEx(key,_T("vid_steps"),0,REG_SZ,(LPBYTE)globals.vid_steps,(DWORD)sizeof(TCHAR)*(1+lstrlen(globals.vid_steps)));
@@ -1580,6 +1581,8 @@ static void ReadSettings()
 	datasize=sizeof(DWORD);
 	r=RegQueryValueEx(key,_T("aif_sort"),NULL,NULL,(LPBYTE)(&globals.aif_sort),&datasize);
 	if(globals.aif_sort<-7 || globals.aif_sort>7) globals.aif_sort=0;
+	datasize=sizeof(DWORD);
+	r=RegQueryValueEx(key,_T("aif_thumbs"),NULL,NULL,(LPBYTE)(&globals.aif_thumbs),&datasize);
 	if(globals.aip_split_prompt<50 || globals.aip_split_prompt>950) globals.aip_split_prompt=500;
 	if(globals.aip_split_neg<50 || globals.aip_split_neg>950) globals.aip_split_neg=220;
 	if(globals.aip_split_thumb<0 || globals.aip_split_thumb>800) globals.aip_split_thumb=0;
@@ -2890,30 +2893,38 @@ static void twpng_RequestThumb(struct aiparams_ctx *c)
 
 static void twpng_LayoutAIParams(HWND hwnd);
 
+// Size of a shell thumbnail, and whether to blend it: only when the alpha channel is really
+// used, many thumbnails leave it 0.
+static BOOL twpng_BmpInfo(HBITMAP bmp, int *w, int *h, BOOL *alpha)
+{
+	DIBSECTION ds;
+	ZeroMemory(&ds, sizeof(ds));
+	if(GetObject(bmp, sizeof(ds), &ds) < (int)sizeof(BITMAP) || ds.dsBm.bmWidth<=0) return FALSE;
+	*w = ds.dsBm.bmWidth;
+	*h = ds.dsBm.bmHeight<0 ? -ds.dsBm.bmHeight : ds.dsBm.bmHeight;
+	*alpha = FALSE;
+	if(ds.dsBm.bmBitsPixel==32 && ds.dsBm.bmBits) {
+		const BYTE *px = (const BYTE*)ds.dsBm.bmBits;
+		size_t cnt = (size_t)*w * *h;
+		BOOL some = FALSE, partial = FALSE;
+		for(size_t i=0; i<cnt; i++) {
+			BYTE a = px[i*4+3];
+			if(a) some = TRUE;
+			if(a!=255) partial = TRUE;
+		}
+		*alpha = some && partial;
+	}
+	return TRUE;
+}
+
 // Called on the main thread when a thumbnail is ready.
 static void twpng_ThumbDone(struct twpng_thumbjob *j)
 {
 	struct aiparams_ctx *c = g_aiParamsCtx;
 	if(g_hwndAIParams && c && c->thumbGen==j->gen && !c->thumb) {
-		DIBSECTION ds;
-		ZeroMemory(&ds, sizeof(ds));
-		if(GetObject(j->bmp, sizeof(ds), &ds) >= (int)sizeof(BITMAP) && ds.dsBm.bmWidth>0) {
+		if(twpng_BmpInfo(j->bmp, &c->thumbW, &c->thumbH, &c->thumbAlpha)) {
 			c->thumb = j->bmp;
 			j->bmp = NULL;
-			c->thumbW = ds.dsBm.bmWidth;
-			c->thumbH = ds.dsBm.bmHeight<0 ? -ds.dsBm.bmHeight : ds.dsBm.bmHeight;
-			// Only blend when the alpha channel is really used; many thumbnails leave it 0.
-			if(ds.dsBm.bmBitsPixel==32 && ds.dsBm.bmBits) {
-				const BYTE *px = (const BYTE*)ds.dsBm.bmBits;
-				size_t cnt = (size_t)c->thumbW * c->thumbH;
-				BOOL some = FALSE, partial = FALSE;
-				for(size_t i=0; i<cnt; i++) {
-					BYTE a = px[i*4+3];
-					if(a) some = TRUE;
-					if(a!=255) partial = TRUE;
-				}
-				c->thumbAlpha = some && partial;
-			}
 			twpng_LayoutAIParams(g_hwndAIParams);
 			InvalidateRect(GetDlgItem(g_hwndAIParams, IDC_AIP_THUMB), NULL, TRUE);
 			if(g_hwndFull) InvalidateRect(g_hwndFull, NULL, FALSE);   // stands in until the full image is there
@@ -7439,6 +7450,8 @@ struct twpng_airec {
 	TCHAR *pos, *neg, *set;   // parsed like the viewer does (set includes video info)
 	BYTE mark;                // overview only: 0 = not looked up yet, 1 = unmarked, 2 = marked
 	BYTE gone;                // overview only: deleted or moved away, hidden until the rescan
+	BYTE shown;               // overview only: has a row
+	volatile LONG ready;      // hasAI, pos, neg and set are final; name, size and mtime always are
 };
 
 static void twpng_FreeRec(struct twpng_airec *r)
@@ -7850,9 +7863,10 @@ struct twpng_scan {
 	HWND notify;
 	TCHAR dir[MAX_PATH];           // ends in a backslash
 	struct twpng_airec *recs;      // `total` entries, allocated before scanning starts
-	volatile LONG total;           // -1 while the folder is being listed
-	volatile LONG done;            // recs[0..done) are final and read-only
-	volatile LONG read;            // files actually read this run (not from the index)
+	volatile LONG total;           // -1 while the folder is being listed; then every name is known
+	volatile LONG done;            // records that are `ready`
+	int *todo, ntodo;              // records the index didn't have, in the order they are read
+	volatile LONG read;            // todo[0..read) have been read this run
 	ULONGLONG start;
 };
 
@@ -7861,6 +7875,7 @@ static void twpng_ScanRelease(struct twpng_scan *s)
 	if(InterlockedDecrement(&s->refs)) return;
 	for(LONG i=0; i<s->total; i++) twpng_FreeRec(&s->recs[i]);
 	free(s->recs);
+	free(s->todo);
 	free(s);
 }
 
@@ -7907,12 +7922,11 @@ static DWORD WINAPI twpng_ScanThread(LPVOID p)
 	int nold = twpng_LoadIndex(s->dir, &old);
 
 	s->recs = (struct twpng_airec*)calloc(n ? n : 1, sizeof(struct twpng_airec));
-	if(!s->recs) n = 0;
-	InterlockedExchange(&s->total, n);
-	PostMessage(s->notify, WM_APP_SCAN, 0, (LPARAM)s);
-
-	ULONGLONG lastPost = GetTickCount64();
-	for(int i=0; i<n && !s->cancel; i++) {
+	s->todo = (int*)calloc(n ? n : 1, sizeof(int));
+	if(!s->recs || !s->todo) n = 0;
+	// What the index knows goes in first, so the whole folder can be shown at once; the
+	// other files have their name and date already and are read below.
+	for(int i=0; i<n; i++) {
 		struct twpng_airec *r = &s->recs[i];
 		r->name = ents[i].name;
 		ents[i].name = NULL;
@@ -7926,22 +7940,32 @@ static DWORD WINAPI twpng_ScanThread(LPVOID p)
 			r->pos = o->pos; o->pos = NULL;
 			r->neg = o->neg; o->neg = NULL;
 			r->set = o->set; o->set = NULL;
-		} else {
-			TCHAR full[MAX_PATH], *text = NULL, extra[200];
-			StringCchPrintf(full, MAX_PATH, _T("%s%s"), s->dir, r->name);
-			twpng_ScanFileAI(full, &text, extra, 200);
-			r->hasAI = text!=NULL;
-			struct aiparams_ctx *c = twpng_BuildAICtx(text, extra);
-			if(c) {
-				r->pos = c->pos; c->pos = NULL;
-				r->neg = c->neg; c->neg = NULL;
-				r->set = c->setRaw; c->setRaw = NULL;
-				twpng_FreeAIParamsCtx(c);
-			}
-			free(text);
-			InterlockedIncrement(&s->read);
+			r->ready = 1;
+			s->done++;
 		}
-		InterlockedExchange(&s->done, i+1);
+		else s->todo[s->ntodo++] = i;
+	}
+	InterlockedExchange(&s->total, n);
+	PostMessage(s->notify, WM_APP_SCAN, 0, (LPARAM)s);
+
+	ULONGLONG lastPost = GetTickCount64();
+	for(int k=0; k<s->ntodo && !s->cancel; k++) {
+		struct twpng_airec *r = &s->recs[s->todo[k]];
+		TCHAR full[MAX_PATH], *text = NULL, extra[200];
+		StringCchPrintf(full, MAX_PATH, _T("%s%s"), s->dir, r->name);
+		twpng_ScanFileAI(full, &text, extra, 200);
+		r->hasAI = text!=NULL;
+		struct aiparams_ctx *c = twpng_BuildAICtx(text, extra);
+		if(c) {
+			r->pos = c->pos; c->pos = NULL;
+			r->neg = c->neg; c->neg = NULL;
+			r->set = c->setRaw; c->setRaw = NULL;
+			twpng_FreeAIParamsCtx(c);
+		}
+		free(text);
+		InterlockedExchange(&r->ready, 1);
+		InterlockedIncrement(&s->done);
+		InterlockedIncrement(&s->read);
 		ULONGLONG now = GetTickCount64();
 		if(now - lastPost >= 100) {
 			lastPost = now;
@@ -7949,18 +7973,11 @@ static DWORD WINAPI twpng_ScanThread(LPVOID p)
 		}
 	}
 
-	// Keep what is known: scanned records, plus still-valid old ones for files not reached.
-	int done = s->done;
+	// Keep what is known, also after Stop.
 	struct twpng_airec *save = (struct twpng_airec*)calloc(n ? n : 1, sizeof(struct twpng_airec));
 	if(save) {
 		int k = 0;
-		for(int i=0; i<n; i++) {
-			if(i<done) { save[k++] = s->recs[i]; continue; }
-			struct twpng_airec key;
-			key.name = ents[i].name;
-			struct twpng_airec *o = (nold && key.name) ? (struct twpng_airec*)bsearch(&key, old, nold, sizeof(*old), twpng_CmpRecName) : NULL;
-			if(o && o->size==ents[i].size && o->mtime==ents[i].mtime && o->name) save[k++] = *o;
-		}
+		for(int i=0; i<n; i++) if(s->recs[i].ready) save[k++] = s->recs[i];
 		// Skip the write when nothing changed (the folder watcher rescans on any change).
 		if((k || !nold) && (s->read || k != nold)) twpng_SaveIndex(s->dir, save, k);
 		free(save);   // shallow copies only
@@ -7979,14 +7996,22 @@ static DWORD WINAPI twpng_ScanThread(LPVOID p)
 
 // The search, split into words and folded to lower case.
 #define TWPNG_MAXWORDS 32
-struct twpng_words { TCHAR buf[512]; int off[TWPNG_MAXWORDS], len[TWPNG_MAXWORDS], n; };
+enum { AFW_ANY, AFW_NAME, AFW_PROMPT, AFW_NEG, AFW_SETTING };
+struct twpng_words {
+	TCHAR buf[1024];
+	int off[TWPNG_MAXWORDS], len[TWPNG_MAXWORDS];     // the text to look for (len 0: just "key:")
+	int koff[TWPNG_MAXWORDS], klen[TWPNG_MAXWORDS];   // AFW_SETTING: the key, "key:text" in buf
+	BYTE field[TWPNG_MAXWORDS], neg[TWPNG_MAXWORDS];
+	int n;
+};
 
 struct twpng_folderdlg {
 	struct twpng_scan *scan;
 	TCHAR dir[MAX_PATH];
 	int *rows;          // indexes into scan->recs that match the search
 	int nrows, caprows;
-	int filtered;       // recs[0..filtered) have been checked against the search
+	BOOL listed;        // rows are built for this scan and search
+	LONG seen;          // scan->todo[0..seen) were checked again after they were read
 	TCHAR search[512];
 	BOOL finished, stopped;
 	int sortCol;                  // column the rows are sorted on (0 = File: the folder's order)
@@ -7996,13 +8021,14 @@ struct twpng_folderdlg {
 	struct twpng_watch *watch;
 	LONG watchGen;
 	ULONGLONG lastSort;           // re-sorting while a scan runs is limited to once a second
-	BOOL unsorted;                // rows were added since the last sort
 	TCHAR follow[MAX_PATH];       // file shown in the viewer, selected once its row is there
 	BOOL markedOnly;              // "Marked only": rows of marked files only
 	struct twpng_words words;     // the search, split and folded
 	HIMAGELIST checks;            // checkbox glyphs for the rows, drawn for the theme
 	int checksDark;               // theme the glyphs were drawn for, -1 = none yet
 	BOOL restoring;               // rows are being selected again: no count update per row
+	BOOL thumbs;                  // thumbnails are on
+	int thumbTop;                 // top row when thumbnails were last asked for
 };
 
 // Columns of the folder overview list.
@@ -8042,7 +8068,8 @@ static BOOL twpng_FindSetting(const TCHAR *set, const TCHAR *key, TCHAR *out, in
 	return FALSE;
 }
 
-// ---- search: every space-separated word must appear in the file name, prompts or settings
+// ---- search: every word must appear in the file name, prompts or settings. "a phrase",
+// -word (not), file: / prompt: / neg: (only there) and key:value for a setting.
 // Case-insensitive through a folding table (one lookup per character; StrStrI took seconds
 // for 100,000 prompts), and spread over a few threads for a big folder.
 
@@ -8084,32 +8111,128 @@ static BOOL twpng_HasWord(const TCHAR *s, const TCHAR *w, int wl)
 	return FALSE;
 }
 
+// The same in the first n characters of s; `num`: not in the middle of a number.
+static BOOL twpng_HasWordN(const TCHAR *s, int n, const TCHAR *w, int wl, BOOL num)
+{
+	for(int i=0; i+wl<=n; i++) {
+		int k = 0;
+		while(k<wl && TWPNG_FOLD(s[i+k])==w[k]) k++;
+		if(k==wl && !(num && i && (_istdigit(s[i-1]) || s[i-1]==_T('.')))) return TRUE;
+	}
+	return FALSE;
+}
+
+static BOOL twpng_IsNumber(const TCHAR *s, int n)
+{
+	int digits = 0, dots = 0;
+	for(int i=0; i<n; i++) {
+		if(s[i]>=_T('0') && s[i]<=_T('9')) digits++;
+		else if(s[i]==_T('.')) dots++;
+		else return FALSE;
+	}
+	return digits>0 && dots<2 && n<40;
+}
+
+static double twpng_NumberN(const TCHAR *s, int n)
+{
+	TCHAR b[40];
+	StringCchCopyN(b, 40, s, (size_t)n);
+	return _tcstod(b, NULL);
+}
+
+// Does a setting of "k: v, k: v" with `key` in its name (whole words: "cfg" is "CFG scale",
+// "lora" also "LoRAs") hold `val`? A number must be the same number, or for a seed the start.
+static BOOL twpng_HasSetting(const TCHAR *p, const TCHAR *key, int kl, const TCHAR *val, int vl)
+{
+	BOOL num = twpng_IsNumber(val, vl);
+	while(p && *p) {
+		const TCHAR *ke = p;
+		while(*ke && *ke!=_T(':')) ke++;
+		if(!*ke) return FALSE;
+		const TCHAR *v = ke+1, *e;
+		while(*v==_T(' ')) v++;
+		BOOL q = FALSE, hit = FALSE;
+		for(e=v; *e && (q || !(e[0]==_T(',') && e[1]==_T(' '))); e++) if(*e==_T('"')) q = !q;
+		for(const TCHAR *k=p; k+kl<=ke && !hit; k++) {
+			if(k>p && k[-1]!=_T(' ')) continue;
+			int i = 0;
+			while(i<kl && TWPNG_FOLD(k[i])==key[i]) i++;
+			const TCHAR *x = k+kl;
+			if(i==kl && x<ke && TWPNG_FOLD(*x)==_T('s')) x++;
+			hit = i==kl && (x==ke || *x==_T(' '));
+		}
+		if(hit) {
+			int n = (int)(e-v);
+			if(!vl) return TRUE;
+			if(num && twpng_IsNumber(v, n)) {
+				if(kl==4 && !_tcsncmp(key, _T("seed"), 4)) { if(vl<=n && !_tcsncmp(v, val, (size_t)vl)) return TRUE; }
+				else if(twpng_NumberN(v, n)==twpng_NumberN(val, vl)) return TRUE;
+			}
+			else if(twpng_HasWordN(v, n, val, vl, num)) return TRUE;
+		}
+		p = *e ? e+2 : e;
+	}
+	return FALSE;
+}
+
 static void twpng_SplitWords(const TCHAR *search, struct twpng_words *w)
 {
 	twpng_InitFold();
-	w->n = 0;
+	ZeroMemory(w, sizeof(*w));
 	int o = 0;
 	const TCHAR *p = search;
 	while(w->n < TWPNG_MAXWORDS && g_fold) {
 		while(*p==_T(' ')) p++;
 		if(!*p) break;
-		w->off[w->n] = o;
-		while(*p && *p!=_T(' ') && o<510) w->buf[o++] = TWPNG_FOLD(*p++);
-		w->len[w->n] = o - w->off[w->n];
+		int i = w->n;
+		w->field[i] = AFW_ANY;
+		w->neg[i] = 0;
+		if(*p==_T('-') && p[1] && p[1]!=_T(' ')) { w->neg[i] = 1; p++; }
+		const TCHAR *k = p;
+		while(_istalpha(*k)) k++;
+		if(k>p && *k==_T(':')) {
+			w->field[i] = AFW_SETTING;
+			w->koff[i] = o;
+			w->klen[i] = (int)(k-p);
+			while(p<=k) w->buf[o++] = TWPNG_FOLD(*p++);
+			const TCHAR *key = w->buf + w->koff[i];
+			if(!_tcsncmp(key, _T("file:"), 5) || !_tcsncmp(key, _T("name:"), 5)) w->field[i] = AFW_NAME;
+			else if(!_tcsncmp(key, _T("prompt:"), 7)) w->field[i] = AFW_PROMPT;
+			else if(!_tcsncmp(key, _T("neg:"), 4) || !_tcsncmp(key, _T("negative:"), 9)) w->field[i] = AFW_NEG;
+		}
+		w->off[i] = o;
+		TCHAR end = _T(' ');
+		if(*p==_T('"')) { end = _T('"'); p++; }   // up to the closing quote, or the end while typing
+		while(*p && *p!=end) w->buf[o++] = TWPNG_FOLD(*p++);
+		if(*p==_T('"')) p++;
+		w->len[i] = o - w->off[i];
 		w->buf[o++] = 0;
-		if(w->len[w->n]) w->n++;
-		while(*p && *p!=_T(' ')) p++;
+		if(w->len[i] || w->field[i]!=AFW_ANY) w->n++;
 	}
 }
 
 static BOOL twpng_RecMatches(const struct twpng_airec *r, const struct twpng_words *w)
 {
+	BOOL ready = r->ready!=0;
 	for(int i=0; i<w->n; i++) {
 		const TCHAR *x = w->buf + w->off[i];
 		int l = w->len[i];
-		if(!(twpng_HasWord(r->name, x, l) || twpng_HasWord(r->pos, x, l) ||
-		     twpng_HasWord(r->neg, x, l) || twpng_HasWord(r->set, x, l)))
-			return FALSE;
+		BOOL h;
+		if(w->field[i]==AFW_NAME) h = !l || twpng_HasWord(r->name, x, l);
+		else if(!ready) {
+			// Only the name is known: show it if that is enough. It is checked again once read.
+			if(w->neg[i] || w->field[i]!=AFW_ANY || !twpng_HasWord(r->name, x, l)) return FALSE;
+			continue;
+		}
+		else if(w->field[i]==AFW_PROMPT) h = l ? twpng_HasWord(r->pos, x, l) : r->pos && r->pos[0];
+		else if(w->field[i]==AFW_NEG) h = l ? twpng_HasWord(r->neg, x, l) : r->neg && r->neg[0];
+		else {
+			h = w->field[i]==AFW_SETTING && twpng_HasSetting(r->set, w->buf + w->koff[i], w->klen[i], x, l);
+			if(w->field[i]==AFW_SETTING) { x = w->buf + w->koff[i]; l += w->klen[i]+1; }   // or literally, like "<lora:name"
+			h = h || twpng_HasWord(r->name, x, l) || twpng_HasWord(r->pos, x, l) ||
+				twpng_HasWord(r->neg, x, l) || twpng_HasWord(r->set, x, l);
+		}
+		if(h == (w->neg[i]!=0)) return FALSE;
 	}
 	return TRUE;
 }
@@ -8154,7 +8277,7 @@ static void twpng_MatchRange(const struct twpng_airec *recs, const struct twpng_
 
 // ---- sorting: click a column header, again to reverse ----
 
-struct twpng_skey { int rec; ULONGLONG u; double d; const TCHAR *s; TCHAR *own; const TCHAR *name; };
+struct twpng_skey { int rec; BOOL pend; ULONGLONG u; double d; const TCHAR *s; TCHAR *own; const TCHAR *name; };
 static int g_afSortCol;
 static BOOL g_afSortDesc;
 
@@ -8162,6 +8285,7 @@ static int twpng_CmpSkey(const void *a, const void *b)
 {
 	const struct twpng_skey *x = (const struct twpng_skey*)a, *y = (const struct twpng_skey*)b;
 	int c;
+	if(x->pend != y->pend) return x->pend ? 1 : -1;   // not read yet: last, either way
 	switch(g_afSortCol) {
 	case AFC_FILE:     c = StrCmpLogicalW(x->name, y->name); break;
 	case AFC_MODIFIED:
@@ -8180,6 +8304,7 @@ static void twpng_MakeSkey(const struct twpng_airec *r, int col, struct twpng_sk
 	TCHAR buf[256];
 	ZeroMemory(k, sizeof(*k));
 	k->name = r->name;
+	if(col>=AFC_SEED && !r->ready) { k->pend = TRUE; return; }
 	switch(col) {
 	case AFC_MODIFIED: k->u = r->mtime; break;
 	case AFC_SEED:
@@ -8311,45 +8436,70 @@ static void twpng_FolderSortClick(HWND hwnd, struct twpng_folderdlg *f, int col)
 	twpng_NavChanged();
 }
 
+static BOOL twpng_FolderAddRow(struct twpng_folderdlg *f, int rec)
+{
+	if(f->nrows==f->caprows) {
+		int nc = f->caprows ? f->caprows*2 : 1024;
+		int *nr = (int*)realloc(f->rows, (size_t)nc*sizeof(int));
+		if(!nr) return FALSE;
+		f->rows = nr; f->caprows = nc;
+	}
+	f->rows[f->nrows++] = rec;
+	f->scan->recs[rec].shown = 1;
+	return TRUE;
+}
+
+// Build the rows once the names are known, then bring them up to date as files are read:
+// a file can turn out to match the search, or move in the sort order.
 static void twpng_FolderFilterMore(HWND hwnd, struct twpng_folderdlg *f)
 {
-	if(!f->scan || f->scan->total<=0) return;
-	LONG done = f->scan->done;
-	int before = f->nrows;
-	BYTE *hit = NULL;
-	if(f->words.n && done > f->filtered && (hit = (BYTE*)malloc((size_t)done))!=NULL)
-		twpng_MatchRange(f->scan->recs, &f->words, f->filtered, done, hit);
-	for(; f->filtered<done; f->filtered++) {
-		if(f->words.n && (!hit || !hit[f->filtered])) continue;
-		if(f->scan->recs[f->filtered].gone) continue;
-		if(f->markedOnly && !twpng_RecMarked(f, &f->scan->recs[f->filtered])) continue;
-		if(f->nrows==f->caprows) {
-			int nc = f->caprows ? f->caprows*2 : 1024;
-			int *nr = (int*)realloc(f->rows, (size_t)nc*sizeof(int));
-			if(!nr) break;
-			f->rows = nr; f->caprows = nc;
+	struct twpng_scan *s = f->scan;
+	if(!s || s->total<=0) return;
+	HWND lv = GetDlgItem(hwnd, IDC_AF_LIST);
+	ULONGLONG now = GetTickCount64();
+	if(!f->listed) {
+		int n = s->total;
+		f->seen = s->read;   // first: what is read from here on is checked again below
+		BYTE *hit = f->words.n ? (BYTE*)calloc((size_t)n, 1) : NULL;
+		if(hit) twpng_MatchRange(s->recs, &f->words, 0, n, hit);
+		f->nrows = 0;
+		for(int i=0; i<n; i++) {
+			struct twpng_airec *r = &s->recs[i];
+			r->shown = 0;
+			if(f->words.n && (!hit || !hit[i])) continue;
+			if(r->gone || (f->markedOnly && !twpng_RecMarked(f, r))) continue;
+			if(!twpng_FolderAddRow(f, i)) break;
 		}
-		f->rows[f->nrows++] = f->filtered;
+		free(hit);
+		f->listed = TRUE;
+		f->lastSort = now;
+		twpng_FolderSortRows(f);
+		ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL);
+		InvalidateRect(lv, NULL, FALSE);
+		return;
 	}
-	free(hit);
-	if(f->nrows!=before || (f->finished && f->unsorted)) {
-		HWND lv = GetDlgItem(hwnd,IDC_AF_LIST);
-		ULONGLONG now = GetTickCount64();
-		BOOL sortOn = !(f->sortCol==AFC_FILE && !f->sortDesc);
-		f->unsorted = sortOn;
-		if(sortOn && (f->finished || now - f->lastSort >= 1000)) {
-			f->unsorted = FALSE;
-			// The list's selection is by row, so keep it on the same files across the re-sort.
-			struct twpng_listpos pos;
-			twpng_FolderSavePos(lv, f, &pos);
-			twpng_FolderSortRows(f);
-			f->lastSort = now;
-			ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL);
-			InvalidateRect(lv, NULL, FALSE);
-			twpng_FolderRestorePos(lv, f, &pos, TRUE);
-		}
-		else ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
+	LONG rd = s->read;
+	if(rd <= f->seen) return;
+	InvalidateRect(lv, NULL, FALSE);
+	BOOL meta = f->sortCol >= AFC_SEED;   // the order depends on what was read
+	if(!f->words.n && !meta) { f->seen = rd; return; }
+	if(!f->finished && now - f->lastSort < 1000) return;   // rows jumping around ten times a second is no use
+	f->lastSort = now;
+	BOOL added = FALSE;
+	for(; f->seen<rd; f->seen++) {
+		int i = s->todo[f->seen];
+		struct twpng_airec *r = &s->recs[i];
+		if(r->shown || r->gone || (f->words.n && !twpng_RecMatches(r, &f->words))) continue;
+		if(f->markedOnly && !twpng_RecMarked(f, r)) continue;
+		if(twpng_FolderAddRow(f, i)) added = TRUE;
 	}
+	if(!added && !meta) return;
+	// The list's selection is by row, so keep it on the same files.
+	struct twpng_listpos pos;
+	twpng_FolderSavePos(lv, f, &pos);
+	if(!twpng_FolderSortRows(f) && f->nrows>1) qsort(f->rows, (size_t)f->nrows, sizeof(int), twpng_CmpInt);
+	ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL);
+	twpng_FolderRestorePos(lv, f, &pos, TRUE);
 }
 
 // The search changed. Selected files that still match stay selected; with none left, the
@@ -8362,7 +8512,7 @@ static void twpng_FolderRefilter(HWND hwnd, struct twpng_folderdlg *f)
 	GetDlgItemText(hwnd, IDC_AF_SEARCH, f->search, 512);
 	twpng_SplitWords(f->search, &f->words);
 	f->nrows = 0;
-	f->filtered = 0;
+	f->listed = FALSE;
 	ListView_SetItemCountEx(lv, 0, 0);
 	twpng_FolderFilterMore(hwnd, f);
 	twpng_FolderRestorePos(lv, f, &pos, FALSE);
@@ -8399,10 +8549,10 @@ static void twpng_FolderStatus(HWND hwnd, struct twpng_folderdlg *f)
 			if(f->watch) StringCchCat(buf, 300, _T(" Watching for new files."));
 		}
 		else {
-			StringCchPrintf(buf, 300, _T("Scanning %d of %d files"), done, total);
+			StringCchPrintf(buf, 300, _T("Read %d of %d files"), done, total);
 			ULONGLONG el = GetTickCount64() - s->start;
-			if(done>20 && el>1500) {
-				double left = (double)el/done*(total-done)/1000.0;
+			if(s->read>20 && el>1500) {
+				double left = (double)el/s->read*(total-done)/1000.0;
 				TCHAR t[64];
 				if(left < 90) StringCchPrintf(t, 64, _T(", about %d s left"), (int)left+1);
 				else StringCchPrintf(t, 64, _T(", about %d min left"), (int)(left/60)+1);
@@ -8436,8 +8586,6 @@ static BOOL twpng_NavOverview(const TCHAR *path, struct twpng_nav *v)
 	const TCHAR *name;
 	if(!f || !f->scan || f->nrows<=0 || !twpng_SplitPath(path, dir, &name) || lstrcmpi(dir, f->dir)) return FALSE;
 	BOOL filtered = f->words.n || f->markedOnly;
-	// Until the scan is done the plain folder listing knows more files.
-	if(!f->finished && !filtered && f->sortCol==AFC_FILE && !f->sortDesc) return FALSE;
 	const struct twpng_airec *r = twpng_FolderFindRec(f->scan, name);
 	if(!r) return FALSE;
 	v->f = f;
@@ -8571,13 +8719,209 @@ static void twpng_FolderCheckImages(HWND hwnd, struct twpng_folderdlg *f)
 	f->checksDark = dark;
 }
 
+// ---- thumbnails in the overview (the Thumbnails checkbox) ----
+// Only for the rows on screen: a small image list with an empty picture makes the room, the
+// custom draw paints from this cache and asks for what is missing. A few threads get them
+// from the shell (Explorer's cache), the last one asked for first.
+
+#define WM_APP_FTHUMB (WM_APP+30)   // wParam: slot of g_ft that is filled
+#define TWPNG_FTMAX 300
+enum { FT_FREE, FT_ASKED, FT_BUSY, FT_DONE };
+static struct {
+	CRITICAL_SECTION cs;
+	CONDITION_VARIABLE cv;
+	BOOL init;
+	ULONGLONG clock;      // order of use
+	int w, h;             // size to ask for
+	struct { TCHAR path[MAX_PATH]; ULONGLONG mtime, used; HBITMAP bmp; int w, h, state; BOOL alpha; } e[TWPNG_FTMAX];
+} g_ft;
+
+static DWORD WINAPI twpng_FThumbThread(LPVOID)
+{
+	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	EnterCriticalSection(&g_ft.cs);
+	for(;;) {
+		int k = -1;
+		for(int i=0; i<TWPNG_FTMAX; i++)
+			if(g_ft.e[i].state==FT_ASKED && (k<0 || g_ft.e[i].used > g_ft.e[k].used)) k = i;
+		if(k<0) { SleepConditionVariableCS(&g_ft.cv, &g_ft.cs, INFINITE); continue; }
+		g_ft.e[k].state = FT_BUSY;   // the slot stays ours until it is done
+		TCHAR path[MAX_PATH];
+		StringCchCopy(path, MAX_PATH, g_ft.e[k].path);
+		SIZE sz = { g_ft.w, g_ft.h };
+		LeaveCriticalSection(&g_ft.cs);
+		HBITMAP bmp = NULL;
+		int w = 0, h = 0;
+		BOOL alpha = FALSE;
+		IShellItemImageFactory *f = NULL;
+		if(SUCCEEDED(SHCreateItemFromParsingName(path, NULL, IID_PPV_ARGS(&f)))) {
+			if(FAILED(f->GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY, &bmp))) bmp = NULL;
+			f->Release();
+		}
+		if(bmp && !twpng_BmpInfo(bmp, &w, &h, &alpha)) { DeleteObject(bmp); bmp = NULL; }
+		EnterCriticalSection(&g_ft.cs);
+		g_ft.e[k].bmp = bmp; g_ft.e[k].w = w; g_ft.e[k].h = h; g_ft.e[k].alpha = alpha;
+		g_ft.e[k].state = FT_DONE;
+		HWND dlg = g_hwndAIFolder;
+		if(dlg) PostMessage(dlg, WM_APP_FTHUMB, (WPARAM)k, 0);
+	}
+}
+
+// Slot of a file's thumbnail, asked for when it isn't there. Call with g_ft.cs held.
+static int twpng_FThumbSlot(const TCHAR *path, ULONGLONG mtime)
+{
+	int k = -1;
+	for(int i=0; i<TWPNG_FTMAX; i++) {
+		if(g_ft.e[i].state!=FT_FREE && g_ft.e[i].mtime==mtime && !_tcscmp(g_ft.e[i].path, path)) {
+			g_ft.e[i].used = ++g_ft.clock;
+			return i;
+		}
+		if(g_ft.e[i].state==FT_BUSY) continue;
+		if(k<0 || (g_ft.e[k].state!=FT_FREE && (g_ft.e[i].state==FT_FREE || g_ft.e[i].used < g_ft.e[k].used))) k = i;
+	}
+	if(k<0) return -1;
+	if(g_ft.e[k].bmp) DeleteObject(g_ft.e[k].bmp);
+	g_ft.e[k].bmp = NULL;
+	StringCchCopy(g_ft.e[k].path, MAX_PATH, path);
+	g_ft.e[k].mtime = mtime;
+	g_ft.e[k].used = ++g_ft.clock;
+	g_ft.e[k].state = FT_ASKED;
+	WakeConditionVariable(&g_ft.cv);
+	return k;
+}
+
+// Scrolled: forget what was asked for rows that are gone, ask for the ones on screen.
+static void twpng_FolderWantThumbs(HWND lv, struct twpng_folderdlg *f)
+{
+	int top = ListView_GetTopIndex(lv), n = ListView_GetCountPerPage(lv)+1;
+	EnterCriticalSection(&g_ft.cs);
+	for(int i=0; i<TWPNG_FTMAX; i++) if(g_ft.e[i].state==FT_ASKED) g_ft.e[i].state = FT_FREE;
+	for(int i=top+n-1; i>=top; i--) {   // the top row last, so it comes first
+		if(i<0 || i>=f->nrows) continue;
+		const struct twpng_airec *r = &f->scan->recs[f->rows[i]];
+		TCHAR path[MAX_PATH];
+		StringCchPrintf(path, MAX_PATH, _T("%s%s"), f->dir, r->name);
+		twpng_FThumbSlot(path, r->mtime);
+	}
+	LeaveCriticalSection(&g_ft.cs);
+	f->thumbTop = top;
+}
+
+static void twpng_FolderDrawThumb(HWND lv, struct twpng_folderdlg *f, HDC dc, int row)
+{
+	RECT r, hr;
+	if(row<0 || row>=f->nrows || !ListView_GetItemRect(lv, row, &r, LVIR_ICON)) return;
+	HWND hdr = ListView_GetHeader(lv);
+	Header_GetItemRect(hdr, 0, &hr);   // a narrow File column cuts it off
+	MapWindowPoints(hdr, lv, (LPPOINT)&hr, 2);
+	const struct twpng_airec *rec = &f->scan->recs[f->rows[row]];
+	TCHAR path[MAX_PATH];
+	StringCchPrintf(path, MAX_PATH, _T("%s%s"), f->dir, rec->name);
+	int sv = SaveDC(dc);
+	IntersectClipRect(dc, hr.left, r.top, hr.right, r.bottom);
+	EnterCriticalSection(&g_ft.cs);
+	int k = twpng_FThumbSlot(path, rec->mtime);
+	if(k>=0 && g_ft.e[k].state==FT_DONE && g_ft.e[k].bmp) {
+		int w = g_ft.e[k].w, h = g_ft.e[k].h, dw = w, dh = h;
+		if(dw > g_ft.w) { dh = MulDiv(dh, g_ft.w, dw); dw = g_ft.w; }
+		if(dh > g_ft.h) { dw = MulDiv(dw, g_ft.h, dh); dh = g_ft.h; }
+		int x = (r.left+r.right-dw)/2, y = (r.top+r.bottom-dh)/2;
+		HDC mdc = CreateCompatibleDC(dc);
+		HGDIOBJ old = SelectObject(mdc, g_ft.e[k].bmp);
+		BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+		if(!g_ft.e[k].alpha || !AlphaBlend(dc, x, y, dw, dh, mdc, 0, 0, w, h, bf)) {
+			SetStretchBltMode(dc, HALFTONE);
+			SetBrushOrgEx(dc, 0, 0, NULL);
+			StretchBlt(dc, x, y, dw, dh, mdc, 0, 0, w, h, SRCCOPY);
+		}
+		SelectObject(mdc, old);
+		DeleteDC(mdc);
+	}
+	LeaveCriticalSection(&g_ft.cs);
+	RestoreDC(dc, sv);
+}
+
+// A thumbnail came in: redraw its row if it is on screen.
+static void twpng_FolderThumbDone(HWND hwnd, struct twpng_folderdlg *f, int k)
+{
+	if(!f->scan || !f->thumbs || k<0 || k>=TWPNG_FTMAX) return;
+	HWND lv = GetDlgItem(hwnd, IDC_AF_LIST);
+	TCHAR path[MAX_PATH];
+	EnterCriticalSection(&g_ft.cs);
+	StringCchCopy(path, MAX_PATH, g_ft.e[k].path);
+	LeaveCriticalSection(&g_ft.cs);
+	const TCHAR *name = _tcsrchr(path, _T('\\'));
+	int top = ListView_GetTopIndex(lv), n = ListView_GetCountPerPage(lv)+1;
+	for(int i=top; name && i<top+n && i<f->nrows; i++)
+		if(!_tcscmp(f->scan->recs[f->rows[i]].name, name+1)) { ListView_RedrawItems(lv, i, i); break; }
+}
+
+// Free the pictures (the overview closed, or thumbnails are off).
+static void twpng_FThumbClear()
+{
+	if(!g_ft.init) return;
+	EnterCriticalSection(&g_ft.cs);
+	for(int i=0; i<TWPNG_FTMAX; i++) {
+		if(g_ft.e[i].state==FT_BUSY) continue;
+		if(g_ft.e[i].bmp) DeleteObject(g_ft.e[i].bmp);
+		g_ft.e[i].bmp = NULL;
+		g_ft.e[i].state = FT_FREE;
+	}
+	LeaveCriticalSection(&g_ft.cs);
+}
+
+static void twpng_FolderSetThumbs(HWND hwnd, struct twpng_folderdlg *f, BOOL on)
+{
+	if(f->thumbs==on) return;
+	HWND lv = GetDlgItem(hwnd, IDC_AF_LIST);
+	int dpi = (int)GetDpiForWindow(lv);
+	if(!dpi) dpi = 96;
+	if(!g_ft.init) {
+		InitializeCriticalSection(&g_ft.cs);
+		InitializeConditionVariable(&g_ft.cv);
+		g_ft.init = TRUE;
+		for(int i=0; i<3; i++) {
+			HANDLE th = CreateThread(NULL, 0, twpng_FThumbThread, NULL, 0, NULL);
+			if(th) CloseHandle(th);
+		}
+	}
+	if(!on) twpng_FThumbClear();
+	EnterCriticalSection(&g_ft.cs);
+	g_ft.w = MulDiv(128, dpi, 96);
+	g_ft.h = MulDiv(72, dpi, 96);
+	LeaveCriticalSection(&g_ft.cs);
+	int w = on ? g_ft.w+8 : 1, h = on ? g_ft.h+6 : 1;
+	// One fully transparent picture: it only sets the row height and the room before the name.
+	HIMAGELIST il = ImageList_Create(w, h, ILC_COLOR32|ILC_MASK, 1, 0);
+	HBITMAP bmp = CreateBitmap(w, h, 1, 32, NULL), mask = CreateBitmap(w, h, 1, 1, NULL);
+	HDC dc = CreateCompatibleDC(NULL);
+	HGDIOBJ old = SelectObject(dc, mask);
+	PatBlt(dc, 0, 0, w, h, WHITENESS);
+	SelectObject(dc, bmp);
+	PatBlt(dc, 0, 0, w, h, BLACKNESS);
+	SelectObject(dc, old);
+	DeleteDC(dc);
+	ImageList_Add(il, bmp, mask);
+	DeleteObject(bmp);
+	DeleteObject(mask);
+	HIMAGELIST prev = ListView_SetImageList(lv, il, LVSIL_SMALL);
+	if(prev) ImageList_Destroy(prev);
+	int cw = ListView_GetColumnWidth(lv, 0) + (on ? g_ft.w : -g_ft.w);
+	ListView_SetColumnWidth(lv, 0, cw>80 ? cw : 80);
+	f->thumbs = on;
+	f->thumbTop = -1;
+	InvalidateRect(lv, NULL, TRUE);
+	int foc = ListView_GetNextItem(lv, -1, LVNI_FOCUSED);
+	if(foc>=0) ListView_EnsureVisible(lv, foc, FALSE);
+}
+
 // Count line, the header's mark-all checkbox and the action buttons.
 static void twpng_FolderMarkUI(HWND hwnd, struct twpng_folderdlg *f)
 {
 	int marked = 0, shownMarked = 0;
 	if(f->scan && f->scan->total > 0) {
-		LONG done = f->scan->done;
-		for(LONG i=0; i<done; i++) if(twpng_RecMarked(f, &f->scan->recs[i])) marked++;
+		LONG n = f->scan->total;
+		for(LONG i=0; i<n; i++) if(twpng_RecMarked(f, &f->scan->recs[i])) marked++;
 		if(marked) for(int i=0; i<f->nrows; i++) if(f->scan->recs[f->rows[i]].mark==2) shownMarked++;
 	}
 	TCHAR buf[100];
@@ -8610,7 +8954,7 @@ static void twpng_FolderRefilterKeep(HWND hwnd, struct twpng_folderdlg *f)
 	struct twpng_listpos pos;
 	twpng_FolderSavePos(lv, f, &pos);
 	f->nrows = 0;
-	f->filtered = 0;
+	f->listed = FALSE;
 	twpng_FolderFilterMore(hwnd, f);
 	ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL);
 	InvalidateRect(lv, NULL, FALSE);
@@ -8622,7 +8966,7 @@ static void twpng_FolderRefilterKeep(HWND hwnd, struct twpng_folderdlg *f)
 static struct twpng_airec *twpng_FolderFindRec(struct twpng_scan *s, const TCHAR *name)
 {
 	if(!s || s->total<=0) return NULL;
-	int lo = 0, hi = s->done;
+	int lo = 0, hi = s->total;
 	struct twpng_dirent key;
 	key.name = (TCHAR*)name;
 	while(lo < hi) {
@@ -8652,7 +8996,7 @@ static void twpng_MarksChanged(const TCHAR *dir, const TCHAR *const *names, int 
 				if(r) r->mark = on ? 2 : 1;
 				else redo = TRUE;   // not reached yet, or a sort order surprise: look up again
 			}
-			if(redo) for(LONG i=0; i<s->done; i++) s->recs[i].mark = 0;
+			if(redo) for(LONG i=0; i<s->total; i++) s->recs[i].mark = 0;
 		}
 		if(f->markedOnly) twpng_FolderRefilterKeep(g_hwndAIFolder, f);
 		else InvalidateRect(GetDlgItem(g_hwndAIFolder, IDC_AF_LIST), NULL, FALSE);
@@ -8827,7 +9171,7 @@ static void twpng_FilesGone(const TCHAR *dir, const TCHAR *const *names, int n)
 				if(GetFileAttributes(p)!=INVALID_FILE_ATTRIBUTES) { StringCchCopy(next, MAX_PATH, p); break; }
 		// The last file the overview shows: on to its neighbor in the folder.
 		struct twpng_airec *r = !next[0] && v.f ? twpng_FolderFindRec(v.f->scan, _tcsrchr(g_aiParamsCtx->path, _T('\\'))+1) : NULL;
-		int at = r ? (int)(r - v.f->scan->recs) : 0, cnt = r ? v.f->scan->done : 0;
+		int at = r ? (int)(r - v.f->scan->recs) : 0, cnt = r ? v.f->scan->total : 0;
 		for(int pass=0; r && pass<2 && !next[0]; pass++)
 			for(int i = pass ? at-1 : at+1; i>=0 && i<cnt; i += pass ? -1 : 1) {
 				StringCchPrintf(p, MAX_PATH, _T("%s%s"), dir, v.f->scan->recs[i].name);
@@ -9003,7 +9347,7 @@ static void twpng_FolderSwapIn(HWND hwnd, struct twpng_folderdlg *f)
 	f->finished = TRUE;
 	f->stopped = FALSE;
 	f->nrows = 0;
-	f->filtered = 0;
+	f->listed = FALSE;
 	twpng_FolderFilterMore(hwnd, f);
 	ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL);
 	InvalidateRect(lv, NULL, FALSE);
@@ -9024,7 +9368,7 @@ static void twpng_FolderStartScan(HWND hwnd, struct twpng_folderdlg *f)
 	twpng_FolderDropPending(f);
 	f->dirty = FALSE;
 	f->nrows = 0;
-	f->filtered = 0;
+	f->listed = FALSE;
 	f->finished = f->stopped = FALSE;
 	ListView_SetItemCountEx(GetDlgItem(hwnd,IDC_AF_LIST), 0, 0);
 	if(!f->watch || lstrcmpi(f->watch->dir, f->dir)) twpng_FolderWatch(hwnd, f);
@@ -9071,6 +9415,7 @@ static void twpng_LayoutFolder(HWND hwnd)
 	SetWindowPos(GetDlgItem(hwnd,IDC_AF_DELETE), NULL, m+100+gap, bottomY, 70, btnH, SWP_NOZORDER);
 	SetWindowPos(GetDlgItem(hwnd,IDC_AF_COPYTO), NULL, m+170+2*gap, bottomY, 90, btnH, SWP_NOZORDER);
 	SetWindowPos(GetDlgItem(hwnd,IDC_AF_MOVETO), NULL, m+260+3*gap, bottomY, 90, btnH, SWP_NOZORDER);
+	SetWindowPos(GetDlgItem(hwnd,IDC_AF_THUMBS), NULL, m+350+5*gap, bottomY+2, 95, rowH-4, SWP_NOZORDER);
 	SetWindowPos(GetDlgItem(hwnd,IDCANCEL), NULL, W-m-70, bottomY, 70, btnH, SWP_NOZORDER);
 }
 
@@ -9116,9 +9461,9 @@ static void twpng_FolderExportCsv(HWND hwnd, struct twpng_folderdlg *f)
 	for(int i=0; i<f->nrows && kv; i++) {
 		const struct twpng_airec *r = &f->scan->recs[f->rows[i]];
 		twpng_CsvField(&b, r->name, FALSE);
-		twpng_CsvField(&b, r->pos, FALSE);
-		twpng_CsvField(&b, r->neg, FALSE);
-		int n = twpng_SplitSettings(r->set, kv, 200);
+		twpng_CsvField(&b, r->ready ? r->pos : NULL, FALSE);
+		twpng_CsvField(&b, r->ready ? r->neg : NULL, FALSE);
+		int n = twpng_SplitSettings(r->ready ? r->set : NULL, kv, 200);
 		BOOL *used = (BOOL*)calloc(n ? n : 1, sizeof(BOOL));
 		for(int k=0; cols[k]; k++) {
 			const TCHAR *val = NULL;
@@ -9278,7 +9623,7 @@ static void twpng_FolderContextMenu(HWND hwnd, struct twpng_folderdlg *f, int x,
 				tb_add(&b, sel[i]->name, -1);
 			} else {
 				if(i) tb_add(&b, _T("\r\n\r\n"), 4);
-				TCHAR *t = twpng_LfToCrlf(sel[i]->pos);
+				TCHAR *t = sel[i]->ready ? twpng_LfToCrlf(sel[i]->pos) : NULL;
 				if(t) { tb_add(&b, t, -1); free(t); }
 			}
 		}
@@ -9326,8 +9671,12 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 			if(globals.window_prefs.aifolder.w>0 && globals.window_prefs.aifolder.h>0)
 				twpng_SetWindowPos(hwnd, &globals.window_prefs.aifolder);
 			twpng_LayoutFolder(hwnd);
+			if(globals.aif_thumbs) {
+				CheckDlgButton(hwnd, IDC_AF_THUMBS, BST_CHECKED);
+				twpng_FolderSetThumbs(hwnd, f, TRUE);
+			}
 			twpng_FolderStartScan(hwnd, f);
-			SendDlgItemMessage(hwnd, IDC_AF_SEARCH, EM_SETCUEBANNER, TRUE, (LPARAM)L"File name, prompt or settings");
+			SendDlgItemMessage(hwnd, IDC_AF_SEARCH, EM_SETCUEBANNER, TRUE, (LPARAM)L"File name, prompt or settings; also seed:123  model:name  \"a phrase\"  -word");
 			SetFocus(GetDlgItem(hwnd, IDC_AF_SEARCH));
 			return FALSE;
 		}
@@ -9335,7 +9684,7 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 		twpng_LayoutFolder(hwnd);
 		return TRUE;
 	case WM_GETMINMAXINFO:
-		((LPMINMAXINFO)lParam)->ptMinTrackSize.x = 520;
+		((LPMINMAXINFO)lParam)->ptMinTrackSize.x = 620;
 		((LPMINMAXINFO)lParam)->ptMinTrackSize.y = 300;
 		return TRUE;
 	case WM_EXITSIZEMOVE:
@@ -9360,6 +9709,9 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 			if(g_hwndAIParams && g_aiParamsCtx) twpng_UpdateAINav(g_hwndAIParams, g_aiParamsCtx);
 			if(wParam==1 && f->dirty && !f->stopped) twpng_FolderQuietScan(hwnd, f);
 		}
+		return TRUE;
+	case WM_APP_FTHUMB:
+		if(f) twpng_FolderThumbDone(hwnd, f, (int)wParam);
 		return TRUE;
 	case WM_APP_HDRCHECK:
 		if(f) twpng_FolderMarkAll(hwnd, f);
@@ -9392,10 +9744,15 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 						INDEXTOSTATEIMAGEMASK(twpng_RecMarked(f, r) ? 2 : 1);
 					di->item.stateMask |= LVIS_STATEIMAGEMASK;
 				}
+				if(di->item.mask & LVIF_IMAGE) di->item.iImage = 0;
 				if(!(di->item.mask & LVIF_TEXT)) return TRUE;
 				TCHAR *out = di->item.pszText;
 				int cap = di->item.cchTextMax;
 				out[0] = 0;
+				if(!r->ready && di->item.iSubItem>=AFC_SEED) {
+					if(di->item.iSubItem==AFC_PROMPT) StringCchCopy(out, cap, _T("(not read yet)"));
+					return TRUE;
+				}
 				switch(di->item.iSubItem) {
 				case AFC_FILE: StringCchCopy(out, cap, r->name); break;
 				case AFC_MODIFIED:
@@ -9469,18 +9826,26 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 			}
 			if(nh->code==NM_CUSTOMDRAW && ((LPNMCUSTOMDRAW)lParam)->dwDrawStage==CDDS_PREPAINT)
 				twpng_FolderCheckImages(hwnd, f);   // after a theme switch
-			if(nh->code==NM_CUSTOMDRAW && globals.dark) {
-				// The dark theme draws the selection of an unfocused list almost like the
-				// background, and the row of the file in the viewer should stand out.
+			if(nh->code==NM_CUSTOMDRAW && (globals.dark || f->thumbs)) {
 				LPNMLVCUSTOMDRAW cd = (LPNMLVCUSTOMDRAW)lParam;
 				LRESULT r = CDRF_DODEFAULT;
-				if(cd->nmcd.dwDrawStage==CDDS_PREPAINT) r = CDRF_NOTIFYITEMDRAW;
-				else if(cd->nmcd.dwDrawStage==CDDS_ITEMPREPAINT && GetFocus()!=nh->hwndFrom &&
-				        ListView_GetItemState(nh->hwndFrom, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED)) {
-					cd->nmcd.uItemState &= ~CDIS_SELECTED;
-					cd->clrTextBk = RGB(0x46,0x46,0x46);
-					cd->clrText = RGB(0xff,0xff,0xff);
+				if(cd->nmcd.dwDrawStage==CDDS_PREPAINT) {
+					r = CDRF_NOTIFYITEMDRAW;
+					if(f->thumbs && f->scan && ListView_GetTopIndex(nh->hwndFrom)!=f->thumbTop) twpng_FolderWantThumbs(nh->hwndFrom, f);
 				}
+				else if(cd->nmcd.dwDrawStage==CDDS_ITEMPREPAINT) {
+					if(f->thumbs) r = CDRF_NOTIFYPOSTPAINT;
+					// The dark theme draws the selection of an unfocused list almost like the
+					// background, and the row of the file in the viewer should stand out.
+					if(globals.dark && GetFocus()!=nh->hwndFrom &&
+					   ListView_GetItemState(nh->hwndFrom, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED)) {
+						cd->nmcd.uItemState &= ~CDIS_SELECTED;
+						cd->clrTextBk = RGB(0x46,0x46,0x46);
+						cd->clrText = RGB(0xff,0xff,0xff);
+					}
+				}
+				else if(cd->nmcd.dwDrawStage==CDDS_ITEMPOSTPAINT && f->thumbs && f->scan)
+					twpng_FolderDrawThumb(nh->hwndFrom, f, cd->nmcd.hdc, (int)cd->nmcd.dwItemSpec);
 				SetWindowLongPtr(hwnd, DWLP_MSGRESULT, r);
 				return TRUE;
 			}
@@ -9544,6 +9909,10 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 			twpng_FolderRefilterKeep(hwnd, f);
 			twpng_FolderStatus(hwnd, f);
 			return TRUE;
+		case IDC_AF_THUMBS:
+			globals.aif_thumbs = IsDlgButtonChecked(hwnd, IDC_AF_THUMBS)==BST_CHECKED;
+			twpng_FolderSetThumbs(hwnd, f, globals.aif_thumbs);
+			return TRUE;
 		case IDC_AF_DELETE:
 		case IDC_AF_COPYTO:
 		case IDC_AF_MOVETO:
@@ -9567,6 +9936,7 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 		}
 		SetWindowLongPtr(hwnd, DWLP_USER, 0);
 		if(g_hwndAIFolder==hwnd) g_hwndAIFolder = NULL;
+		twpng_FThumbClear();
 		twpng_NavChanged();   // back to name order
 		return TRUE;
 	}
