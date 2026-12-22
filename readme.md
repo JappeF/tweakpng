@@ -42,7 +42,7 @@ Civitai):
 - **Folder Overview** (Tools menu, or the Folder Overview button / Ctrl+F in the viewer,
   which then keeps the row of the file you are viewing selected) - all images and videos of a
   folder in one list with date, seed, model, mode, duration and prompt, a search box
-  (words, `"a phrase"`, `-word`, `seed:123`, `model:name`), optional thumbnails, sortable columns, a right-click menu (open, show in Explorer, copy path or prompt) and
+  (words, `"a phrase"`, `this|that`, `-word`, `seed:123`, `model:name`), optional thumbnails, sortable columns, a right-click menu (open, show in Explorer, copy path or prompt) and
   Export CSV. Check rows to mark them (kept per folder), then delete, copy or move them, or
   drag them to another app. Scans in the background and keeps an index, so a folder with 22,000 files
   opens in well under a second the second time. The folder is watched: a render that

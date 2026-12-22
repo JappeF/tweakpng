@@ -8001,7 +8001,9 @@ struct twpng_words {
 	TCHAR buf[1024];
 	int off[TWPNG_MAXWORDS], len[TWPNG_MAXWORDS];     // the text to look for (len 0: just "key:")
 	int koff[TWPNG_MAXWORDS], klen[TWPNG_MAXWORDS];   // AFW_SETTING: the key, "key:text" in buf
-	BYTE field[TWPNG_MAXWORDS], neg[TWPNG_MAXWORDS];
+	BYTE field[TWPNG_MAXWORDS];
+	BYTE neg[TWPNG_MAXWORDS];   // on the first word of a group: none of them
+	BYTE alt[TWPNG_MAXWORDS];   // "or" with the word before it (a|b)
 	int n;
 };
 
@@ -8069,7 +8071,7 @@ static BOOL twpng_FindSetting(const TCHAR *set, const TCHAR *key, TCHAR *out, in
 }
 
 // ---- search: every word must appear in the file name, prompts or settings. "a phrase",
-// -word (not), file: / prompt: / neg: (only there) and key:value for a setting.
+// -word (not), a|b (either), file: / prompt: / neg: (only there) and key:value for a setting.
 // Case-insensitive through a folding table (one lookup per character; StrStrI took seconds
 // for 100,000 prompts), and spread over a few threads for a big folder.
 
@@ -8180,14 +8182,23 @@ static void twpng_SplitWords(const TCHAR *search, struct twpng_words *w)
 	twpng_InitFold();
 	ZeroMemory(w, sizeof(*w));
 	int o = 0;
+	BOOL alt = FALSE, tight = FALSE;   // after a |, and one without a space
 	const TCHAR *p = search;
 	while(w->n < TWPNG_MAXWORDS && g_fold) {
-		while(*p==_T(' ')) p++;
+		while(*p==_T(' ')) { p++; tight = FALSE; }
+		if(*p==_T('|')) {
+			// Without a word before it there is nothing to choose from.
+			alt = w->n>0;
+			tight = alt && p>search && p[-1]!=_T(' ');
+			p++;
+			continue;
+		}
 		if(!*p) break;
 		int i = w->n;
 		w->field[i] = AFW_ANY;
+		w->alt[i] = (BYTE)alt;
 		w->neg[i] = 0;
-		if(*p==_T('-') && p[1] && p[1]!=_T(' ')) { w->neg[i] = 1; p++; }
+		if(!alt && *p==_T('-') && p[1] && p[1]!=_T(' ')) { w->neg[i] = 1; p++; }
 		const TCHAR *k = p;
 		while(_istalpha(*k)) k++;
 		if(k>p && *k==_T(':')) {
@@ -8200,39 +8211,62 @@ static void twpng_SplitWords(const TCHAR *search, struct twpng_words *w)
 			else if(!_tcsncmp(key, _T("prompt:"), 7)) w->field[i] = AFW_PROMPT;
 			else if(!_tcsncmp(key, _T("neg:"), 4) || !_tcsncmp(key, _T("negative:"), 9)) w->field[i] = AFW_NEG;
 		}
+		else if(tight && w->field[i-1]!=AFW_ANY) {
+			// model:a|b is model:a or model:b
+			int kl = w->klen[i-1] + 1;
+			if(o + kl + lstrlen(p) + 2 > (int)(sizeof(w->buf)/sizeof(w->buf[0]))) break;
+			w->field[i] = w->field[i-1];
+			w->koff[i] = o;
+			w->klen[i] = kl-1;
+			memcpy(w->buf+o, w->buf + w->koff[i-1], (size_t)kl*sizeof(TCHAR));
+			o += kl;
+		}
 		w->off[i] = o;
-		TCHAR end = _T(' ');
-		if(*p==_T('"')) { end = _T('"'); p++; }   // up to the closing quote, or the end while typing
-		while(*p && *p!=end) w->buf[o++] = TWPNG_FOLD(*p++);
-		if(*p==_T('"')) p++;
+		if(*p==_T('"')) {   // up to the closing quote, or the end while typing
+			p++;
+			while(*p && *p!=_T('"')) w->buf[o++] = TWPNG_FOLD(*p++);
+			if(*p) p++;
+		}
+		else while(*p && *p!=_T(' ') && *p!=_T('|')) w->buf[o++] = TWPNG_FOLD(*p++);
 		w->len[i] = o - w->off[i];
 		w->buf[o++] = 0;
 		if(w->len[i] || w->field[i]!=AFW_ANY) w->n++;
+		alt = tight = FALSE;
 	}
+}
+
+// One word against a record: 1 = found, 0 = not, -1 = can't tell until the file is read.
+static int twpng_WordMatches(const struct twpng_airec *r, const struct twpng_words *w, int i, BOOL ready)
+{
+	const TCHAR *x = w->buf + w->off[i];
+	int l = w->len[i];
+	if(w->field[i]==AFW_NAME) return !l || twpng_HasWord(r->name, x, l);
+	if(!ready) return w->field[i]==AFW_ANY && twpng_HasWord(r->name, x, l) ? 1 : -1;
+	if(w->field[i]==AFW_PROMPT) return l ? twpng_HasWord(r->pos, x, l) : r->pos && r->pos[0];
+	if(w->field[i]==AFW_NEG) return l ? twpng_HasWord(r->neg, x, l) : r->neg && r->neg[0];
+	if(w->field[i]==AFW_SETTING) {
+		if(twpng_HasSetting(r->set, w->buf + w->koff[i], w->klen[i], x, l)) return 1;
+		x = w->buf + w->koff[i];   // or literally, like "<lora:name"
+		l += w->klen[i]+1;
+	}
+	return twpng_HasWord(r->name, x, l) || twpng_HasWord(r->pos, x, l) ||
+		twpng_HasWord(r->neg, x, l) || twpng_HasWord(r->set, x, l);
 }
 
 static BOOL twpng_RecMatches(const struct twpng_airec *r, const struct twpng_words *w)
 {
 	BOOL ready = r->ready!=0;
-	for(int i=0; i<w->n; i++) {
-		const TCHAR *x = w->buf + w->off[i];
-		int l = w->len[i];
-		BOOL h;
-		if(w->field[i]==AFW_NAME) h = !l || twpng_HasWord(r->name, x, l);
-		else if(!ready) {
-			// Only the name is known: show it if that is enough. It is checked again once read.
-			if(w->neg[i] || w->field[i]!=AFW_ANY || !twpng_HasWord(r->name, x, l)) return FALSE;
-			continue;
-		}
-		else if(w->field[i]==AFW_PROMPT) h = l ? twpng_HasWord(r->pos, x, l) : r->pos && r->pos[0];
-		else if(w->field[i]==AFW_NEG) h = l ? twpng_HasWord(r->neg, x, l) : r->neg && r->neg[0];
-		else {
-			h = w->field[i]==AFW_SETTING && twpng_HasSetting(r->set, w->buf + w->koff[i], w->klen[i], x, l);
-			if(w->field[i]==AFW_SETTING) { x = w->buf + w->koff[i]; l += w->klen[i]+1; }   // or literally, like "<lora:name"
-			h = h || twpng_HasWord(r->name, x, l) || twpng_HasWord(r->pos, x, l) ||
-				twpng_HasWord(r->neg, x, l) || twpng_HasWord(r->set, x, l);
-		}
-		if(h == (w->neg[i]!=0)) return FALSE;
+	for(int i=0; i<w->n; ) {
+		int first = i, h = 0;
+		do {
+			if(h!=1) {
+				int m = twpng_WordMatches(r, w, i, ready);
+				if(m) h = m;
+			}
+			i++;
+		} while(i<w->n && w->alt[i]);
+		// Not known yet: no row for now. It is checked again once the file is read.
+		if(h<0 || h==w->neg[first]) return FALSE;
 	}
 	return TRUE;
 }

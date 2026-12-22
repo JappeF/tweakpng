@@ -442,7 +442,7 @@ fixed columns for the common settings plus "Other settings").
   `twpng_FlushMarks` 500 ms after the last one (`TWPNG_MARKSTIMER` on the main window, also
   at exit), not on every click. Unmarking many names is one sorted merge.
 - **Search**: `twpng_SplitWords` parses the box once into `struct twpng_words` (folded
-  words, `"phrase"`, `-not`, `file:`/`prompt:`/`neg:` and `key:value`), `twpng_RecMatches`
+  words, `"phrase"`, `-not`, `a|b` as a group through `alt[]`, `file:`/`prompt:`/`neg:` and `key:value`), `twpng_RecMatches`
   tests a record. `twpng_HasSetting` matches a key on whole words of a setting's name;
   numbers compare as numbers, a seed on its first digits. A `key:value` is also looked for
   literally (`<lora:name`). `twpng_HasWord` matches through `g_fold` (lower case of every

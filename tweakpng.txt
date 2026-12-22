@@ -579,6 +579,8 @@ the viewer stays selected while you browse there.
   "canonical_egg" or "saito rain". Selected files that still match stay
   selected. You can also search more precisely:
     "red sky"       these words together
+    fox|robot       either of them (also "red sky"|rain, model:wan|flux);
+                    -fox|robot leaves out both
     -rain           not the ones with this word (also -"red sky", -model:x)
     seed:3152       a setting: any name from the Settings box, or a word of
                     it (cfg:7, model:wan, sampler:euler, lora:ink). A number
