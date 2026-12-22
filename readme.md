@@ -29,7 +29,8 @@ Civitai):
   (reference/image/first-last frame/text to video) and the reference or first/last frame
   images that were used.
 - **Browse a folder** - Prev/Next or the arrow keys step through the images and videos in
-  the same folder; hold them to race through it. Double-click the picture for a full-screen
+  the same folder; hold them to race through it. With the Folder Overview open they follow
+  its sort order and search. Double-click the picture for a full-screen
   view you browse the same way, Esc to go back.
 - **Culling renders** - S marks a file, Delete sends it to the Recycle Bin and moves on.
   Drag the picture to any app, drop files on the viewer, and right-click for everything else

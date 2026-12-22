@@ -158,6 +158,11 @@ keyed off the EXIF UserComment tag; for MP4/MOV, keyed off QuickTime metadata (s
     F5 is pressed; the old list stays usable meanwhile. For the open document it opens the next file as the document, with
     `g_keepAIView` set so the document change doesn't close the viewer; otherwise it just
     reads the next file (`twpng_ReadAnyAIParams`).
+    The order comes from `twpng_NavFor` (also used by racing, the menu, the full-screen line
+    and `twpng_FilesGone`): while the overview shows the same folder these are its rows
+    (`twpng_NavOverview`: sorted and filtered), else `g_sib`. A file the overview hides goes
+    on from the place it would have in the sort order. `twpng_NavChanged` refreshes the
+    title and buttons whenever the overview's rows or order change.
   - **Thumbnail**: `twpng_RequestThumb` asks the shell (`IShellItemImageFactory`,
     `SIIGBF_THUMBNAILONLY`) for Explorer's thumbnail on a background thread and posts it
     back (`WM_APP_THUMB`); a generation counter drops results for files no longer shown.
@@ -398,7 +403,9 @@ fixed columns for the common settings plus "Other settings").
   The header gets `HDF_SORTUP/DOWN` (the dark header custom draw in `MainListSubclassProc`
   paints the arrow itself). Remembered as `globals.aif_sort` (registry `aif_sort`: column+1,
   negative = descending). Selection, focus and top row are kept by file name
-  (`twpng_FolderSavePos` / `twpng_FolderRestorePos`).
+  (`twpng_FolderSavePos` / `twpng_FolderRestorePos`), also when the search changes; if
+  nothing is left selected then, the viewer's file is. While restoring, `f->restoring`
+  skips the count update per row.
 - **Watching** (`twpng_FolderWatch`, `twpng_WatchThread`): `FindFirstChangeNotification`
   plus a 10 s check of the folder's time (network/cloud drives) posts
   `WM_APP_FOLDERCHANGED` (generation-checked); after 1.5 s of quiet `twpng_FolderQuietScan`
@@ -435,7 +442,7 @@ fixed columns for the common settings plus "Other settings").
   picker), all through `twpng_FileOp` (`IFileOperation` with `FOF_ALLOWUNDO`, so the shell
   handles progress, name clashes and drives without a Recycle Bin; a playing video of one
   of the files is stopped first). `twpng_FilesGone` then drops gone files from the marks and
-  `g_sib`, rescans the overview and moves the viewer on. Ctrl+C puts the files on the
+  `g_sib`, hides their rows (`gone` flag), rescans the overview and moves the viewer on. Ctrl+C puts the files on the
   clipboard and `LVN_BEGINDRAG` drags them (`twpng_FilesDataObject`: a shell data object
   from `SHCreateShellItemArrayFromIDLists`, `SHDoDragDrop` with copy/link only). Both need
   `OleInitialize` (WinMain).

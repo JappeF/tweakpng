@@ -2712,17 +2712,43 @@ static void twpng_SibForget(const TCHAR *path)
 	}
 }
 
+// Where Prev/Next go from a file: the rows of the Folder Overview while it shows the file's
+// folder (its sort order, only what the search shows), else the folder in name order.
+struct twpng_nav {
+	int n, idx;                  // files in the order, position of this one or -1
+	int prev, next;              // positions to go to, -1 = none
+	BOOL filtered;               // the overview hides files (search or "Marked only")
+	struct twpng_folderdlg *f;   // the overview, or NULL: `list` (owned by g_sib)
+	TCHAR **list;
+};
+
+static BOOL twpng_NavOverview(const TCHAR *path, struct twpng_nav *v);
+static BOOL twpng_NavPath(const struct twpng_nav *v, int i, TCHAR *out);
+
+static void twpng_NavFor(const TCHAR *path, struct twpng_nav *v)
+{
+	ZeroMemory(v, sizeof(*v));
+	v->idx = v->prev = v->next = -1;
+	if(!path[0] || twpng_NavOverview(path, v)) return;
+	v->n = twpng_GetSiblings(path, &v->list, &v->idx, FALSE);
+	if(v->idx<0) return;
+	v->prev = v->idx-1;
+	v->next = v->idx<v->n-1 ? v->idx+1 : -1;
+}
+
 // Title shows the file and its position in the folder; Prev/Next enable at the ends.
 static void twpng_UpdateAINav(HWND hwnd, struct aiparams_ctx *c)
 {
-	TCHAR title[MAX_PATH+80];
-	TCHAR **list = NULL;
-	int idx = -1, n = 0;
-	if(c->path[0]) n = twpng_GetSiblings(c->path, &list, &idx, FALSE);
+	TCHAR title[MAX_PATH+80], old[MAX_PATH+80];
+	struct twpng_nav v;
+	twpng_NavFor(c->path, &v);
 	const TCHAR *base = _tcsrchr(c->path, _T('\\'));
 	base = base ? base+1 : c->path;
-	if(base[0] && idx>=0)
-		StringCchPrintf(title, MAX_PATH+80, _T("AI Generation Parameters - %s (%d/%d)"), base, idx+1, n);
+	if(base[0] && v.idx>=0)
+		StringCchPrintf(title, MAX_PATH+80, v.filtered ? _T("AI Generation Parameters - %s (%d/%d shown)") :
+			_T("AI Generation Parameters - %s (%d/%d)"), base, v.idx+1, v.n);
+	else if(base[0] && v.f)
+		StringCchPrintf(title, MAX_PATH+80, _T("AI Generation Parameters - %s (not shown in the overview)"), base);
 	else if(base[0] && g_sib.loading)
 		StringCchPrintf(title, MAX_PATH+80, _T("AI Generation Parameters - %s (listing folder...)"), base);
 	else if(base[0])
@@ -2730,9 +2756,10 @@ static void twpng_UpdateAINav(HWND hwnd, struct aiparams_ctx *c)
 	else
 		StringCchCopy(title, MAX_PATH+80, _T("AI Generation Parameters"));
 	if(base[0] && twpng_IsMarkedPath(c->path)) StringCchCat(title, MAX_PATH+80, _T(" - Marked"));
-	SetWindowText(hwnd, title);
-	EnableWindow(GetDlgItem(hwnd,IDC_AIP_PREV), idx>0);
-	EnableWindow(GetDlgItem(hwnd,IDC_AIP_NEXT), idx>=0 && idx<n-1);
+	GetWindowText(hwnd, old, MAX_PATH+80);
+	if(lstrcmp(old, title)) SetWindowText(hwnd, title);   // also called while a scan runs
+	EnableWindow(GetDlgItem(hwnd,IDC_AIP_PREV), v.prev>=0);
+	EnableWindow(GetDlgItem(hwnd,IDC_AIP_NEXT), v.next>=0);
 }
 
 // Video playback state (see "Video playback" below the full-screen view).
@@ -2950,17 +2977,16 @@ static void twpng_RaceStep(int dir)
 {
 	struct aiparams_ctx *c = g_aiParamsCtx;
 	if(!c || !c->path[0]) return;
-	TCHAR **list;
-	int idx, n = twpng_GetSiblings(c->path, &list, &idx, FALSE);
-	if(idx<0 || idx+dir<0 || idx+dir>=n) return;
+	struct twpng_nav v;
+	TCHAR p[MAX_PATH];
+	twpng_NavFor(c->path, &v);
+	if(!twpng_NavPath(&v, dir<0 ? v.prev : v.next, p)) return;
 	if(!g_race.active) {
 		g_race.active = TRUE;
 		g_race.wasDoc = c->isDoc;
 		g_race.wasPlaying = twpng_VideoPlaying();
 		twpng_VideoStop();
 	}
-	TCHAR p[MAX_PATH];
-	StringCchCopy(p, MAX_PATH, list[idx+dir]);
 	twpng_ShowAIParams(NULL, NULL, p, FALSE);
 }
 
@@ -3637,17 +3663,15 @@ static void twpng_ViewAIParams(HWND owner)
 
 static void twpng_OpenInViewer(const TCHAR *path);
 
-// Prev/Next in the viewer: step through the supported files in the same folder.
+// Prev/Next in the viewer: step through the supported files in the same folder (twpng_NavFor).
 static void twpng_AIParamsNavigate(int dir)
 {
 	struct aiparams_ctx *c = g_aiParamsCtx;
 	if(!c || !c->path[0]) return;
-	TCHAR **list;
-	int idx, n = twpng_GetSiblings(c->path, &list, &idx, FALSE);
-	if(idx<0 || idx+dir<0 || idx+dir>=n) return;
+	struct twpng_nav v;
 	TCHAR next[MAX_PATH];
-	StringCchCopy(next, MAX_PATH, list[idx+dir]);
-	twpng_ViewerGoTo(next);
+	twpng_NavFor(c->path, &v);
+	if(twpng_NavPath(&v, dir<0 ? v.prev : v.next, next)) twpng_ViewerGoTo(next);
 }
 
 // Show `path` in the viewer, as the document when the viewer shows the document.
@@ -3825,9 +3849,9 @@ static void twpng_FullStatusText(TCHAR *line, int cap)
 {
 	const TCHAR *base = _tcsrchr(g_full.path, _T('\\'));
 	base = base ? base+1 : g_full.path;
-	TCHAR **list;
-	int idx = -1, n = g_full.path[0] ? twpng_GetSiblings(g_full.path, &list, &idx, FALSE) : 0;
-	if(idx>=0) StringCchPrintf(line, cap, _T("%s  (%d/%d)"), base, idx+1, n);
+	struct twpng_nav v;
+	twpng_NavFor(g_full.path, &v);
+	if(v.idx>=0) StringCchPrintf(line, cap, v.filtered ? _T("%s  (%d/%d shown)") : _T("%s  (%d/%d)"), base, v.idx+1, v.n);
 	else StringCchCopy(line, cap, base);
 	if(g_full.path[0] && twpng_IsMarkedPath(g_full.path)) StringCchCat(line, cap, _T("   \x2713 marked"));
 	BOOL vid = twpng_IsVideoPath(g_full.path);
@@ -5373,8 +5397,8 @@ static void twpng_PicMenu(HWND owner, POINT scr)
 	struct aiparams_ctx *c = g_aiParamsCtx;
 	if(!c || !c->path[0]) return;
 	BOOL vid = twpng_IsVideoPath(c->path);
-	TCHAR **list;
-	int idx = -1, n = twpng_GetSiblings(c->path, &list, &idx, FALSE);
+	struct twpng_nav v;
+	twpng_NavFor(c->path, &v);
 	int steps[32], ns = twpng_SpeedSteps(steps, 32);
 	HMENU m = CreatePopupMenu();
 	if(!m) return;
@@ -5384,8 +5408,8 @@ static void twpng_PicMenu(HWND owner, POINT scr)
 		AppendMenu(m, MF_STRING|(globals.vid_muted ? MF_CHECKED : 0), PM_MUTE, _T("M&ute\tM"));
 		AppendMenu(m, MF_SEPARATOR, 0, NULL);
 	}
-	AppendMenu(m, MF_STRING|(idx>0 ? 0 : MF_GRAYED), PM_PREV, _T("Pre&vious\tLeft"));
-	AppendMenu(m, MF_STRING|(idx>=0 && idx<n-1 ? 0 : MF_GRAYED), PM_NEXT, _T("&Next\tRight"));
+	AppendMenu(m, MF_STRING|(v.prev>=0 ? 0 : MF_GRAYED), PM_PREV, _T("Pre&vious\tLeft"));
+	AppendMenu(m, MF_STRING|(v.next>=0 ? 0 : MF_GRAYED), PM_NEXT, _T("&Next\tRight"));
 	AppendMenu(m, MF_STRING|(twpng_IsMarkedPath(c->path) ? MF_CHECKED : 0), PM_MARK, _T("&Mark\tS"));
 	AppendMenu(m, MF_SEPARATOR, 0, NULL);
 	AppendMenu(m, MF_STRING, PM_FULL, g_hwndFull ? _T("Exit &Full Screen\tEsc") : _T("&Full Screen\tF11"));
@@ -7414,6 +7438,7 @@ struct twpng_airec {
 	BOOL hasAI;
 	TCHAR *pos, *neg, *set;   // parsed like the viewer does (set includes video info)
 	BYTE mark;                // overview only: 0 = not looked up yet, 1 = unmarked, 2 = marked
+	BYTE gone;                // overview only: deleted or moved away, hidden until the rescan
 };
 
 static void twpng_FreeRec(struct twpng_airec *r)
@@ -7977,6 +8002,7 @@ struct twpng_folderdlg {
 	struct twpng_words words;     // the search, split and folded
 	HIMAGELIST checks;            // checkbox glyphs for the rows, drawn for the theme
 	int checksDark;               // theme the glyphs were drawn for, -1 = none yet
+	BOOL restoring;               // rows are being selected again: no count update per row
 };
 
 // Columns of the folder overview list.
@@ -8148,6 +8174,31 @@ static int twpng_CmpSkey(const void *a, const void *b)
 	return c;
 }
 
+// Sort key of one record; free k->own.
+static void twpng_MakeSkey(const struct twpng_airec *r, int col, struct twpng_skey *k)
+{
+	TCHAR buf[256];
+	ZeroMemory(k, sizeof(*k));
+	k->name = r->name;
+	switch(col) {
+	case AFC_MODIFIED: k->u = r->mtime; break;
+	case AFC_SEED:
+		twpng_FindSetting(r->set, _T("Seed"), buf, 256);
+		k->u = _tcstoui64(buf, NULL, 10);
+		break;
+	case AFC_MODEL:
+	case AFC_MODE:
+		twpng_FindSetting(r->set, col==AFC_MODEL ? _T("Model") : _T("Mode"), buf, 256);
+		k->s = k->own = _tcsdup(buf);
+		break;
+	case AFC_DURATION:
+		twpng_FindSetting(r->set, _T("Duration"), buf, 256);
+		k->d = buf[0] ? _tcstod(buf, NULL) : -1;
+		break;
+	case AFC_PROMPT: k->s = r->pos; break;
+	}
+}
+
 // Sort f->rows on the chosen column. FALSE if nothing to do (File ascending is the folder's
 // own order).
 static BOOL twpng_FolderSortRows(struct twpng_folderdlg *f)
@@ -8155,28 +8206,9 @@ static BOOL twpng_FolderSortRows(struct twpng_folderdlg *f)
 	if((f->sortCol==AFC_FILE && !f->sortDesc) || f->nrows<2 || !f->scan) return FALSE;
 	struct twpng_skey *k = (struct twpng_skey*)calloc((size_t)f->nrows, sizeof(*k));
 	if(!k) return FALSE;
-	TCHAR buf[256];
 	for(int i=0; i<f->nrows; i++) {
-		const struct twpng_airec *r = &f->scan->recs[f->rows[i]];
+		twpng_MakeSkey(&f->scan->recs[f->rows[i]], f->sortCol, &k[i]);
 		k[i].rec = f->rows[i];
-		k[i].name = r->name;
-		switch(f->sortCol) {
-		case AFC_MODIFIED: k[i].u = r->mtime; break;
-		case AFC_SEED:
-			twpng_FindSetting(r->set, _T("Seed"), buf, 256);
-			k[i].u = _tcstoui64(buf, NULL, 10);
-			break;
-		case AFC_MODEL:
-		case AFC_MODE:
-			twpng_FindSetting(r->set, f->sortCol==AFC_MODEL ? _T("Model") : _T("Mode"), buf, 256);
-			k[i].s = k[i].own = _tcsdup(buf);
-			break;
-		case AFC_DURATION:
-			twpng_FindSetting(r->set, _T("Duration"), buf, 256);
-			k[i].d = buf[0] ? _tcstod(buf, NULL) : -1;
-			break;
-		case AFC_PROMPT: k[i].s = r->pos; break;
-		}
 	}
 	g_afSortCol = f->sortCol;
 	g_afSortDesc = f->sortDesc;
@@ -8209,11 +8241,6 @@ static int twpng_CmpInt(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-static int twpng_CmpStrPtr(const void *a, const void *b)
-{
-	return lstrcmpi(*(const TCHAR* const*)a, *(const TCHAR* const*)b);
-}
-
 static void twpng_FolderSavePos(HWND lv, struct twpng_folderdlg *f, struct twpng_listpos *p)
 {
 	ZeroMemory(p, sizeof(*p));
@@ -8222,7 +8249,7 @@ static void twpng_FolderSavePos(HWND lv, struct twpng_folderdlg *f, struct twpng
 	if(n>0 && (p->sel = (TCHAR**)calloc((size_t)n, sizeof(TCHAR*)))!=NULL) {
 		for(int i=ListView_GetNextItem(lv, -1, LVNI_SELECTED); i>=0 && p->nsel<n; i=ListView_GetNextItem(lv, i, LVNI_SELECTED))
 			if(i<f->nrows) p->sel[p->nsel++] = _tcsdup(f->scan->recs[f->rows[i]].name);
-		qsort(p->sel, (size_t)p->nsel, sizeof(TCHAR*), twpng_CmpStrPtr);
+		qsort(p->sel, (size_t)p->nsel, sizeof(TCHAR*), twpng_CmpNamePtr);
 	}
 	int top = ListView_GetTopIndex(lv), foc = ListView_GetNextItem(lv, -1, LVNI_FOCUSED);
 	if(top>=0 && top<f->nrows) p->top = _tcsdup(f->scan->recs[f->rows[top]].name);
@@ -8233,14 +8260,18 @@ static void twpng_FolderSavePos(HWND lv, struct twpng_folderdlg *f, struct twpng
 static void twpng_FolderRestorePos(HWND lv, struct twpng_folderdlg *f, struct twpng_listpos *p, BOOL keepTop)
 {
 	int topRow = -1, focRow = -1;
+	f->restoring = TRUE;
 	ListView_SetItemState(lv, -1, 0, LVIS_SELECTED|LVIS_FOCUSED);
 	for(int i=0; i<f->nrows; i++) {
 		const TCHAR *name = f->scan->recs[f->rows[i]].name;
-		if(p->nsel && bsearch(&name, p->sel, (size_t)p->nsel, sizeof(TCHAR*), twpng_CmpStrPtr))
+		if(p->nsel && bsearch(&name, p->sel, (size_t)p->nsel, sizeof(TCHAR*), twpng_CmpNamePtr))
 			ListView_SetItemState(lv, i, LVIS_SELECTED, LVIS_SELECTED);
-		if(p->focus && !lstrcmpi(name, p->focus)) { focRow = i; ListView_SetItemState(lv, i, LVIS_FOCUSED, LVIS_FOCUSED); }
-		if(p->top && !lstrcmpi(name, p->top)) topRow = i;
+		if(p->focus && !twpng_CmpName(name, p->focus)) { focRow = i; ListView_SetItemState(lv, i, LVIS_FOCUSED, LVIS_FOCUSED); }
+		if(p->top && !twpng_CmpName(name, p->top)) topRow = i;
 	}
+	ListView_SetSelectionMark(lv, focRow);   // Shift+click selects from here
+	f->restoring = FALSE;
+	twpng_FolderMarkUI(GetParent(lv), f);
 	if(keepTop && topRow>=0) {
 		RECT r;
 		if(ListView_GetItemRect(lv, 0, &r, LVIR_BOUNDS))
@@ -8251,6 +8282,13 @@ static void twpng_FolderRestorePos(HWND lv, struct twpng_folderdlg *f, struct tw
 	free(p->sel);
 	free(p->top);
 	free(p->focus);
+}
+
+// The overview's rows or their order changed: the viewer's position and Prev/Next too.
+static void twpng_NavChanged()
+{
+	if(g_hwndAIParams && g_aiParamsCtx) twpng_UpdateAINav(g_hwndAIParams, g_aiParamsCtx);
+	if(g_hwndFull) twpng_VideoUI();
 }
 
 static void twpng_FolderSortClick(HWND hwnd, struct twpng_folderdlg *f, int col)
@@ -8270,6 +8308,7 @@ static void twpng_FolderSortClick(HWND hwnd, struct twpng_folderdlg *f, int col)
 	InvalidateRect(lv, NULL, FALSE);
 	twpng_FolderRestorePos(lv, f, &pos, FALSE);
 	twpng_FolderHeaderArrows(hwnd, f);
+	twpng_NavChanged();
 }
 
 static void twpng_FolderFilterMore(HWND hwnd, struct twpng_folderdlg *f)
@@ -8282,6 +8321,7 @@ static void twpng_FolderFilterMore(HWND hwnd, struct twpng_folderdlg *f)
 		twpng_MatchRange(f->scan->recs, &f->words, f->filtered, done, hit);
 	for(; f->filtered<done; f->filtered++) {
 		if(f->words.n && (!hit || !hit[f->filtered])) continue;
+		if(f->scan->recs[f->filtered].gone) continue;
 		if(f->markedOnly && !twpng_RecMarked(f, &f->scan->recs[f->filtered])) continue;
 		if(f->nrows==f->caprows) {
 			int nc = f->caprows ? f->caprows*2 : 1024;
@@ -8312,15 +8352,23 @@ static void twpng_FolderFilterMore(HWND hwnd, struct twpng_folderdlg *f)
 	}
 }
 
+// The search changed. Selected files that still match stay selected; with none left, the
+// file in the viewer is selected if it is shown.
 static void twpng_FolderRefilter(HWND hwnd, struct twpng_folderdlg *f)
 {
+	HWND lv = GetDlgItem(hwnd, IDC_AF_LIST);
+	struct twpng_listpos pos;
+	twpng_FolderSavePos(lv, f, &pos);
 	GetDlgItemText(hwnd, IDC_AF_SEARCH, f->search, 512);
 	twpng_SplitWords(f->search, &f->words);
 	f->nrows = 0;
 	f->filtered = 0;
-	ListView_SetItemCountEx(GetDlgItem(hwnd,IDC_AF_LIST), 0, 0);
+	ListView_SetItemCountEx(lv, 0, 0);
 	twpng_FolderFilterMore(hwnd, f);
-	InvalidateRect(GetDlgItem(hwnd,IDC_AF_LIST), NULL, TRUE);
+	twpng_FolderRestorePos(lv, f, &pos, FALSE);
+	if(!ListView_GetSelectedCount(lv) && g_hwndAIParams && g_aiParamsCtx) twpng_FolderFollow(g_aiParamsCtx->path);
+	InvalidateRect(lv, NULL, TRUE);
+	twpng_NavChanged();
 }
 
 // A marquee while the folder is listed (the total isn't known yet), a normal bar after.
@@ -8368,22 +8416,79 @@ static void twpng_FolderStatus(HWND hwnd, struct twpng_folderdlg *f)
 	ShowWindow(GetDlgItem(hwnd, IDC_AF_STOP), f->finished ? SW_HIDE : SW_SHOW);
 }
 
+static struct twpng_airec *twpng_FolderFindRec(struct twpng_scan *s, const TCHAR *name);
+
+// Row that shows a record of f->scan, or -1.
+static int twpng_FolderRowOf(struct twpng_folderdlg *f, const struct twpng_airec *r)
+{
+	if(!r) return -1;
+	int rec = (int)(r - f->scan->recs);
+	for(int i=0; i<f->nrows; i++) if(f->rows[i]==rec) return i;
+	return -1;
+}
+
+// Prev/Next through the overview's rows, when it shows the folder of `path`. A file it
+// hides (the search, or just unmarked in "Marked only") goes on from where it would be.
+static BOOL twpng_NavOverview(const TCHAR *path, struct twpng_nav *v)
+{
+	struct twpng_folderdlg *f = g_hwndAIFolder ? (struct twpng_folderdlg*)GetWindowLongPtr(g_hwndAIFolder, DWLP_USER) : NULL;
+	TCHAR dir[MAX_PATH];
+	const TCHAR *name;
+	if(!f || !f->scan || f->nrows<=0 || !twpng_SplitPath(path, dir, &name) || lstrcmpi(dir, f->dir)) return FALSE;
+	BOOL filtered = f->words.n || f->markedOnly;
+	// Until the scan is done the plain folder listing knows more files.
+	if(!f->finished && !filtered && f->sortCol==AFC_FILE && !f->sortDesc) return FALSE;
+	const struct twpng_airec *r = twpng_FolderFindRec(f->scan, name);
+	if(!r) return FALSE;
+	v->f = f;
+	v->n = f->nrows;
+	v->filtered = filtered;
+	v->idx = twpng_FolderRowOf(f, r);
+	if(v->idx>=0) {
+		v->prev = v->idx-1;
+		v->next = v->idx<v->n-1 ? v->idx+1 : -1;
+		return TRUE;
+	}
+	struct twpng_skey k, m;
+	g_afSortCol = f->sortCol;
+	g_afSortDesc = f->sortDesc;
+	twpng_MakeSkey(r, f->sortCol, &k);
+	int lo = 0, hi = f->nrows;
+	while(lo < hi) {
+		int mid = (lo+hi)/2;
+		twpng_MakeSkey(&f->scan->recs[f->rows[mid]], f->sortCol, &m);
+		int c = twpng_CmpSkey(&m, &k);
+		free(m.own);
+		if(c < 0) lo = mid+1; else hi = mid;
+	}
+	free(k.own);
+	v->prev = lo-1;
+	v->next = lo<f->nrows ? lo : -1;
+	return TRUE;
+}
+
+static BOOL twpng_NavPath(const struct twpng_nav *v, int i, TCHAR *out)
+{
+	if(i<0 || i>=v->n) return FALSE;
+	if(v->f) StringCchPrintf(out, MAX_PATH, _T("%s%s"), v->f->dir, v->f->scan->recs[v->f->rows[i]].name);
+	else StringCchCopy(out, MAX_PATH, v->list[i]);
+	return TRUE;
+}
+
 // Select the row of the file the viewer shows. FALSE while the scan hasn't reached it (or
 // the search hides it); it is tried again as rows come in.
 static BOOL twpng_FolderApplyFollow(HWND hwnd, struct twpng_folderdlg *f)
 {
 	if(!f->follow[0] || !f->scan) return FALSE;
-	for(int i=0; i<f->nrows; i++) {
-		if(lstrcmpi(f->scan->recs[f->rows[i]].name, f->follow)) continue;
-		HWND lv = GetDlgItem(hwnd, IDC_AF_LIST);
-		ListView_SetItemState(lv, -1, 0, LVIS_SELECTED|LVIS_FOCUSED);
-		ListView_SetItemState(lv, i, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
-		ListView_SetSelectionMark(lv, i);
-		ListView_EnsureVisible(lv, i, FALSE);
-		f->follow[0] = 0;
-		return TRUE;
-	}
-	return FALSE;
+	int i = twpng_FolderRowOf(f, twpng_FolderFindRec(f->scan, f->follow));
+	if(i<0) return FALSE;
+	HWND lv = GetDlgItem(hwnd, IDC_AF_LIST);
+	ListView_SetItemState(lv, -1, 0, LVIS_SELECTED|LVIS_FOCUSED);
+	ListView_SetItemState(lv, i, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
+	ListView_SetSelectionMark(lv, i);
+	ListView_EnsureVisible(lv, i, FALSE);
+	f->follow[0] = 0;
+	return TRUE;
 }
 
 // The viewer moved to `path`: follow it when the overview shows that folder.
@@ -8510,6 +8615,7 @@ static void twpng_FolderRefilterKeep(HWND hwnd, struct twpng_folderdlg *f)
 	ListView_SetItemCountEx(lv, f->nrows, LVSICF_NOSCROLL);
 	InvalidateRect(lv, NULL, FALSE);
 	twpng_FolderRestorePos(lv, f, &pos, TRUE);
+	twpng_NavChanged();
 }
 
 // The overview's record of `name`, found the way the records are sorted, or NULL.
@@ -8585,7 +8691,7 @@ static TCHAR **twpng_FolderTargets(HWND hwnd, struct twpng_folderdlg *f, BOOL pr
 	return list;
 }
 
-// Mark or unmark the selected rows (Space), or just `row`: all get the opposite of the first.
+// Mark the selected rows (Space), or unmark them when they all are; or toggle just `row`.
 static void twpng_FolderToggleRows(HWND hwnd, struct twpng_folderdlg *f, int row)
 {
 	if(!f->scan) return;
@@ -8599,7 +8705,9 @@ static void twpng_FolderToggleRows(HWND hwnd, struct twpng_folderdlg *f, int row
 	else
 		for(int i=ListView_GetNextItem(lv, -1, LVNI_SELECTED); i>=0 && i<f->nrows && n<cnt; i=ListView_GetNextItem(lv, i, LVNI_SELECTED))
 			names[n++] = f->scan->recs[f->rows[i]].name;
-	if(n) twpng_SetMarks(f->dir, names, n, !twpng_IsMarked(f->dir, names[0]));
+	BOOL all = TRUE;
+	for(int i=0; i<n && all; i++) all = twpng_IsMarked(f->dir, names[i]);
+	if(n) twpng_SetMarks(f->dir, names, n, !all);
 	free(names);
 }
 
@@ -8711,11 +8819,20 @@ static void twpng_FilesGone(const TCHAR *dir, const TCHAR *const *names, int n)
 	}
 	TCHAR next[MAX_PATH] = _T("");
 	if(viewerGone) {
-		TCHAR **list;
-		int idx = -1, cnt = twpng_GetSiblings(g_aiParamsCtx->path, &list, &idx, FALSE);
-		for(int pass=0; pass<2 && !next[0] && idx>=0; pass++)
-			for(int i = pass ? idx-1 : idx+1; i>=0 && i<cnt; i += pass ? -1 : 1)
-				if(GetFileAttributes(list[i])!=INVALID_FILE_ATTRIBUTES) { StringCchCopy(next, MAX_PATH, list[i]); break; }
+		struct twpng_nav v;
+		TCHAR p[MAX_PATH];
+		twpng_NavFor(g_aiParamsCtx->path, &v);
+		for(int pass=0; pass<2 && !next[0]; pass++)
+			for(int i = pass ? v.prev : v.next; twpng_NavPath(&v, i, p); i += pass ? -1 : 1)
+				if(GetFileAttributes(p)!=INVALID_FILE_ATTRIBUTES) { StringCchCopy(next, MAX_PATH, p); break; }
+		// The last file the overview shows: on to its neighbor in the folder.
+		struct twpng_airec *r = !next[0] && v.f ? twpng_FolderFindRec(v.f->scan, _tcsrchr(g_aiParamsCtx->path, _T('\\'))+1) : NULL;
+		int at = r ? (int)(r - v.f->scan->recs) : 0, cnt = r ? v.f->scan->done : 0;
+		for(int pass=0; r && pass<2 && !next[0]; pass++)
+			for(int i = pass ? at-1 : at+1; i>=0 && i<cnt; i += pass ? -1 : 1) {
+				StringCchPrintf(p, MAX_PATH, _T("%s%s"), dir, v.f->scan->recs[i].name);
+				if(GetFileAttributes(p)!=INVALID_FILE_ATTRIBUTES) { StringCchCopy(next, MAX_PATH, p); break; }
+			}
 	}
 	for(int i=0; i<ng; i++) {
 		TCHAR p[MAX_PATH];
@@ -8723,9 +8840,17 @@ static void twpng_FilesGone(const TCHAR *dir, const TCHAR *const *names, int n)
 		twpng_SibForget(p);
 	}
 	if(ng) twpng_SetMarks(dir, gone, ng, FALSE);
-	free(gone);
 	struct twpng_folderdlg *f = g_hwndAIFolder ? (struct twpng_folderdlg*)GetWindowLongPtr(g_hwndAIFolder, DWLP_USER) : NULL;
-	if(ng && f && !lstrcmpi(f->dir, dir)) twpng_FolderQuietScan(g_hwndAIFolder, f);   // the watcher would too, a moment later
+	if(ng && f && !lstrcmpi(f->dir, dir)) {
+		// Hide the rows at once, so Prev/Next don't step onto them before the rescan is done.
+		for(int i=0; i<ng; i++) {
+			struct twpng_airec *r = twpng_FolderFindRec(f->scan, gone[i]);
+			if(r) r->gone = 1;
+		}
+		twpng_FolderRefilterKeep(g_hwndAIFolder, f);
+		twpng_FolderQuietScan(g_hwndAIFolder, f);   // the watcher would too, a moment later
+	}
+	free(gone);
 	if(next[0]) twpng_ViewerGoTo(next);
 	else if(g_hwndAIParams && g_aiParamsCtx) twpng_UpdateAINav(g_hwndAIParams, g_aiParamsCtx);
 }
@@ -8885,6 +9010,7 @@ static void twpng_FolderSwapIn(HWND hwnd, struct twpng_folderdlg *f)
 	twpng_FolderRestorePos(lv, f, &pos, TRUE);
 	twpng_FolderApplyFollow(hwnd, f);
 	twpng_FolderStatus(hwnd, f);
+	twpng_NavChanged();
 	if(f->dirty) twpng_FolderQuietScan(hwnd, f);
 }
 
@@ -8910,6 +9036,7 @@ static void twpng_FolderStartScan(HWND hwnd, struct twpng_folderdlg *f)
 	SetWindowText(hwnd, title);
 	SetDlgItemText(hwnd, IDC_AF_PATH, f->dir);
 	twpng_FolderStatus(hwnd, f);
+	twpng_NavChanged();
 }
 
 static void twpng_LayoutFolder(HWND hwnd)
@@ -9200,6 +9327,7 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 				twpng_SetWindowPos(hwnd, &globals.window_prefs.aifolder);
 			twpng_LayoutFolder(hwnd);
 			twpng_FolderStartScan(hwnd, f);
+			SendDlgItemMessage(hwnd, IDC_AF_SEARCH, EM_SETCUEBANNER, TRUE, (LPARAM)L"File name, prompt or settings");
 			SetFocus(GetDlgItem(hwnd, IDC_AF_SEARCH));
 			return FALSE;
 		}
@@ -9229,6 +9357,7 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 			twpng_FolderFilterMore(hwnd, f);
 			twpng_FolderApplyFollow(hwnd, f);
 			twpng_FolderStatus(hwnd, f);
+			if(g_hwndAIParams && g_aiParamsCtx) twpng_UpdateAINav(g_hwndAIParams, g_aiParamsCtx);
 			if(wParam==1 && f->dirty && !f->stopped) twpng_FolderQuietScan(hwnd, f);
 		}
 		return TRUE;
@@ -9306,14 +9435,16 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 				ZeroMemory(&ht, sizeof(ht));
 				ht.pt = ((LPNMITEMACTIVATE)lParam)->ptAction;
 				int i = ListView_HitTest(nh->hwndFrom, &ht);
+				f->follow[0] = 0;   // the user's own selection stays
 				if(i>=0 && i<f->nrows && (ht.flags & LVHT_ONITEMSTATEICON)) twpng_FolderToggleRows(hwnd, f, i);
 				return TRUE;
 			}
 			if(nh->code==LVN_ITEMCHANGED || nh->code==LVN_ODSTATECHANGED) {
-				twpng_FolderMarkUI(hwnd, f);
+				if(!f->restoring) twpng_FolderMarkUI(hwnd, f);
 				return TRUE;
 			}
 			if(nh->code==LVN_KEYDOWN) {
+				f->follow[0] = 0;
 				WORD vk = ((LPNMLVKEYDOWN)lParam)->wVKey;
 				BOOL ctrl = GetKeyState(VK_CONTROL)<0;
 				if(vk==VK_SPACE && !ctrl) twpng_FolderToggleRows(hwnd, f, -1);
@@ -9374,7 +9505,18 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 		case IDC_AF_SEARCH:
 			if(HIWORD(wParam)==EN_CHANGE) SetTimer(hwnd, 1, 250, NULL);
 			return TRUE;
-		case IDOK:   // Enter in the search box
+		case IDOK:   // Enter: open the row, or in the search box search now
+			if(GetFocus()==GetDlgItem(hwnd, IDC_AF_LIST)) {
+				HWND lv = GetFocus();
+				int i = ListView_GetNextItem(lv, -1, LVNI_SELECTED|LVNI_FOCUSED);
+				if(i<0) i = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
+				if(i>=0 && i<f->nrows) {
+					TCHAR path[MAX_PATH];
+					StringCchPrintf(path, MAX_PATH, _T("%s%s"), f->dir, f->scan->recs[f->rows[i]].name);
+					twpng_OpenInViewer(path);
+				}
+				return TRUE;
+			}
 			KillTimer(hwnd, 1);
 			twpng_FolderRefilter(hwnd, f);
 			twpng_FolderStatus(hwnd, f);
@@ -9425,6 +9567,7 @@ static INT_PTR CALLBACK DlgProcAIFolder(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 		}
 		SetWindowLongPtr(hwnd, DWLP_USER, 0);
 		if(g_hwndAIFolder==hwnd) g_hwndAIFolder = NULL;
+		twpng_NavChanged();   // back to name order
 		return TRUE;
 	}
 	INT_PTR dr = 0;
