@@ -8,7 +8,7 @@ try {
   [void][W]::PostMessageW([W]::GetDlgItem($d,1141),0xF5,$Z,$Z); $f=Wait-Win '#32770' 'Folder Ov' 10; $lv=[W]::GetDlgItem($f,1127); [void][W]::SetWindowPos($f,$Z,0,0,850,700,0)
   $sw=[Diagnostics.Stopwatch]::StartNew(); while((Count) -lt $n -and $sw.Elapsed.TotalSeconds -lt 5){ Start-Sleep -Milliseconds 20 }
   Ck 'all files listed at once' ((Count) -eq $n) "$($sw.ElapsedMilliseconds) ms, $(Status)"
-  Search 'img_3999'; $s=Status; Ck 'found by name before it is read' ((Rows 3) -contains 'img_3999.png' -and $s -match '^Read') "$s"
+  Search-Fast 'img_3999'; $s=Status; $r=(Rows 3) -join ','; Ck 'found by name before it is read' ($r -eq 'img_3999.png' -and $s -match '^Read') "$r, $s"   # typing takes longer than the scan
   Snap $f 'scanning.png'; Ck 'viewer position' ((Title) -match 'overview|/') (Title)
   Search 'model:m1'; $a=Count; $s=Status; Start-Sleep -Milliseconds 2500; $b=Count; Ck 'matches on settings come in' ($b -gt $a -or $s -notmatch '^Read') "$a then $b, $s"
   $sw.Restart(); while((Status) -notmatch 'files,' -and $sw.Elapsed.TotalSeconds -lt 45){ Start-Sleep -Milliseconds 200 }

@@ -3,7 +3,8 @@
 $name=[IO.Path]::GetFileNameWithoutExtension($MyInvocation.PSCommandPath)
 $root='C:\test'; $out="$root\out"; $exe='C:\src\tweakpng\Release64\tweakpng.exe'
 $log="$out\log.txt"
-function L($t){ Add-Content $log ("{0:HH:mm:ss.f} {1,-7} {2}" -f (Get-Date),$name,$t) }
+# run.ps1 reads the log meanwhile, which can lock it for a moment: a result must not get lost.
+function L($t){ $m="{0:HH:mm:ss.f} {1,-7} {2}" -f (Get-Date),$name,$t; for($try=0;$try -lt 100;$try++){ try { Add-Content $log $m -ErrorAction Stop; return } catch { Start-Sleep -Milliseconds 20 } }; throw "cannot write $log" }
 function Ck($t,$ok,$x){ L ("{0} {1} {2}" -f $(if($ok){'PASS'}else{'FAIL'}),$t,$(if($x){"[$x]"})) }
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
